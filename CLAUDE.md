@@ -8,10 +8,11 @@ The full project guide for all AI agents is in `AGENTS.md`, imported below. Foll
 
 ## Claude Code specifics
 
-- **Permissions:** `.claude/settings.json` denies Read, Edit and Write on `learn/**` and on `.env`. Those rules don't cover Bash, so also never `cat`, `grep`, `sed` or otherwise touch `learn/` or print `.env` values from the shell. To check whether a setting is configured, test for its presence without printing it, e.g. `uv run python -c "import os; from dotenv import load_dotenv; load_dotenv(); print(bool(os.getenv('MONGODB_URI')))"`.
+- **Permissions:** `.claude/settings.json` denies Read, Edit and Write on `learn/**` and on any stray `.env`. Those rules don't cover Bash, so also never `cat`, `grep`, `sed` or otherwise touch `learn/` from the shell, and never print `MONGODB_URI`.
+- **The hidden prompt:** `run.py` and `pat.seed` ask for the MongoDB connection string interactively, which you can't answer. For live runs, use `uv run python run.py --in-memory --port 8765`. When MongoDB is needed (for example seeding), ask the user to run the command in their own terminal.
 - **Live runs:**
   - Start long-running processes (`ollama serve`, `uvicorn`) as background tasks and on a spare port (e.g. `--port 8765`).
   - Wait for readiness with `curl --retry 30 --retry-connrefused --retry-delay 1`, not `sleep`.
   - Stop any process you started before finishing.
-- **MongoDB writes:** `uv run python -m pat.seed` writes to the user's MongoDB, replacing the `pat_*` collections only. It's fine when a task calls for it; say that you ran it.
+- **MongoDB writes:** `uv run python -m pat.seed` replaces the `pat_*` collections in the user's MongoDB. It needs the connection string, so the user runs it.
 - **Commits:** follow the git ground rules in `AGENTS.md`, and use the commit attribution given in the session.

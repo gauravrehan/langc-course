@@ -3,20 +3,21 @@
     uv run python -m pat.seed                 # 5000 historical + 20 in-flight PATs
     uv run python -m pat.seed --in-flight-only  # refresh in-flight PATs for a demo
 
+Asks for the MongoDB connection string (hidden input) unless MONGODB_URI is
+already set in the environment.
+
 Only the PAT collections are replaced; LangGraph checkpoint collections are left alone.
 In-flight PATs get fresh IDs each run, so old agent threads are never reused.
 """
 
 import argparse
 import json
-import os
 import sys
 from datetime import UTC, datetime
 
-from dotenv import load_dotenv
-
 from pat.data import generate_history, generate_in_flight, history_stats
 from pat.repository import PatRepository, build_repository
+from startup import add_mongodb_arguments, configure
 
 
 def seed(
@@ -39,17 +40,17 @@ def seed(
 
 
 def main() -> None:
-    load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--history", type=int, default=5000)
     parser.add_argument("--in-flight", type=int, default=20)
     parser.add_argument("--in-flight-only", action="store_true")
+    add_mongodb_arguments(parser)
     args = parser.parse_args()
 
-    if not os.getenv("MONGODB_URI"):
+    if configure(args) != "mongodb":
         sys.exit(
-            "MONGODB_URI is not set. Without MongoDB the API seeds an in-memory "
-            "store automatically on startup, so there is nothing to do."
+            "No MongoDB connection string given. Without MongoDB the API seeds an "
+            "in-memory store automatically on startup, so there is nothing to do."
         )
     summary = seed(
         build_repository(),

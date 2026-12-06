@@ -10,11 +10,8 @@ import logging
 import os
 from typing import Any, TypeVar
 
-from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
 from pydantic import BaseModel
-
-load_dotenv()
 
 logger = logging.getLogger("pat")
 if not logger.handlers:

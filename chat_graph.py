@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from langchain.chat_models import init_chat_model
-from dotenv import load_dotenv
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from langgraph.checkpoint.memory import InMemorySaver
@@ -15,8 +14,6 @@ from langgraph.checkpoint.mongodb import MongoDBSaver
 from pymongo import MongoClient
 from pydantic import BaseModel, Field, create_model
 from typing_extensions import TypedDict
-
-load_dotenv()
 
 llm = init_chat_model(
     "llama3.2:latest", model_provider="ollama", temperature=0

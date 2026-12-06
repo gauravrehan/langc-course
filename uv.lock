@@ -288,7 +288,6 @@ dependencies = [
     { name = "langchain-ollama" },
     { name = "langgraph" },
     { name = "langgraph-checkpoint-mongodb" },
-    { name = "python-dotenv" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -301,7 +300,6 @@ requires-dist = [
     { name = "langchain-ollama", specifier = ">=1.1.0" },
     { name = "langgraph", specifier = ">=1.2.9" },
     { name = "langgraph-checkpoint-mongodb", specifier = ">=0.5.1" },
-    { name = "python-dotenv", specifier = ">=1.2.2" },
     { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2026.6" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.0" },
 ]

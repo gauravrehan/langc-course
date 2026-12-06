@@ -91,7 +91,8 @@ The first three in-flight PATs are fixed demo scenarios:
 | `docs/` | PAT plan and workflow diagrams |
 | `learn/` | Personal tutorial scripts, unrelated to the app |
 | `AGENTS.md` | Full guide for AI coding agents: architecture, conventions, how to make common changes. `CLAUDE.md` imports it; `.github/copilot-instructions.md` points to it |
-| `.claude/settings.json`, `.cursorignore`, `.aiexclude` | Keep AI tools away from `learn/` and `.env` |
+| `run.py`, `startup.py` | Starts the API; collects settings from options and asks for the MongoDB connection string |
+| `.claude/settings.json`, `.cursorignore`, `.aiexclude` | Keep AI tools away from `learn/` (and any stray `.env`) |
 
 ## Prerequisites
 
@@ -128,32 +129,31 @@ uv sync
 ollama pull llama3.2
 ```
 
-Then create a `.env` file as described in [Configuration](#configuration).
+No configuration file is needed. Settings are given at startup (see [Configuration](#configuration)).
 
 ## Configuration
 
-Settings are read from a `.env` file in the project root. Create it yourself; it is ignored by git. **Never commit `.env`**: it holds credentials.
+There is **no `.env` file**. All settings are given when you start the app.
 
-```dotenv
-# MongoDB (optional). Leave MONGODB_URI unset to use in-memory storage.
-MONGODB_URI=mongodb+srv://<user>:<password>@<cluster-host>/?retryWrites=true&w=majority
-MONGODB_DATABASE=langgraph_chat
-MONGODB_TIMEOUT_MS=5000
+**The only secret is the MongoDB connection string.** When you start the API or the seed command, it asks for the string with hidden input, so it is never written to disk or saved in your shell history. Press Enter to skip MongoDB and use in-memory storage. Keep the connection string in your password manager and paste it when asked.
 
-# LLM for the PAT graphs (optional; these are the defaults).
-PAT_LLM_PROVIDER=ollama
-PAT_LLM_MODEL=llama3.2:latest
-```
+If `MONGODB_URI` is already set as an environment variable (for example by a password manager CLI such as `op run`), it is used without asking.
 
-| Variable | Default | Used for |
-|---|---|---|
-| `MONGODB_URI` | not set (in-memory) | PAT data and LangGraph checkpoints |
-| `MONGODB_DATABASE` | `langgraph_chat` | Database name |
-| `MONGODB_TIMEOUT_MS` | `5000` | MongoDB connection timeout |
-| `PAT_LLM_PROVIDER` | `ollama` | Any provider supported by LangChain's `init_chat_model` |
-| `PAT_LLM_MODEL` | `llama3.2:latest` | Model name for that provider |
+Everything else is a command-line option of `run.py`:
+
+| Option | Environment variable | Default | Used for |
+|---|---|---|---|
+| (asked at startup) | `MONGODB_URI` | in-memory | PAT data and LangGraph checkpoints |
+| `--in-memory` | | off | Skip MongoDB without being asked |
+| `--mongodb-database` | `MONGODB_DATABASE` | `langgraph_chat` | Database name |
+| `--mongodb-timeout-ms` | `MONGODB_TIMEOUT_MS` | `5000` | MongoDB connection timeout |
+| `--llm-provider` | `PAT_LLM_PROVIDER` | `ollama` | Any provider supported by LangChain's `init_chat_model` |
+| `--llm-model` | `PAT_LLM_MODEL` | `llama3.2:latest` | Model name for that provider |
+| `--host`, `--port`, `--reload` | | `127.0.0.1`, `8000`, off | Server address; restart on code changes |
 
 The chat feature always uses `llama3.2` on Ollama; it is set in `chat_graph.py`.
+
+Don't put the connection string in a command, such as `MONGODB_URI=... uv run ...`: the command line is saved in your shell history.
 
 With MongoDB, the PAT data lives in the `pat_history`, `pat_requests`, `pat_gate_events` and `pat_interventions` collections. The checkpoint collections are separate and never touched by the seed command.
 
@@ -167,7 +167,7 @@ Use three terminal windows, all in the project folder. The commands are the same
 ollama serve
 ```
 
-**2. Load the synthetic PAT data.** This step needs MongoDB; without it, skip this step and the API seeds in-memory data automatically.
+**2. Load the synthetic PAT data.** This step needs MongoDB, and it asks for the connection string. Without MongoDB, skip this step: the API seeds in-memory data automatically.
 
 ```bash
 uv run python -m pat.seed                    # first time: 5,000 historical + 20 in-flight PATs
@@ -179,8 +179,11 @@ In-flight PATs are generated relative to the current time, so after a day or two
 **3. Start the API.**
 
 ```bash
-uv run uvicorn chat:app --reload
+uv run python run.py --reload              # asks for the MongoDB connection string (hidden)
+uv run python run.py --reload --in-memory  # no MongoDB, no question
 ```
+
+`uv run uvicorn chat:app --reload` also still works; it uses in-memory storage unless `MONGODB_URI` is set in the environment.
 
 The API is at <http://localhost:8000>. Open **<http://localhost:8000/docs>** for interactive documentation where you can call every endpoint from the browser.
 
@@ -308,14 +311,15 @@ To test against the **real** LLM, follow [Running the API](#running-the-api) and
 | Symptom | Cause | Fix |
 |---|---|---|
 | `/pat` returns 503 "No PAT history found" | MongoDB is configured but empty | `uv run python -m pat.seed` |
-| Log says "MONGODB_URI is not configured" | No `.env`, or the variable is missing | Create `.env` (see [Configuration](#configuration)). The app still runs, using memory |
+| Log says "MONGODB_URI is not configured" | You pressed Enter at the prompt, used `--in-memory`, or started with plain `uvicorn` | Start with `uv run python run.py` and paste the connection string. The app still runs, using memory |
+| No connection-string prompt appears | Not an interactive terminal, or `MONGODB_URI` is already set | Run it in a normal terminal window; check `echo $MONGODB_URI` (Mac) or `$env:MONGODB_URI` (Windows) |
 | LLM connection errors, or every message comes from the template | Ollama isn't running, or the model isn't downloaded | `ollama serve` and `ollama pull llama3.2` |
 | `/pat` lists no PATs, or ticks say "terminated" | Demo PATs are stale | `uv run python -m pat.seed --in-flight-only` |
 | `/pat/{id}/tick` returns 409 | An escalation is waiting for an answer | Answer it with `/pat/{id}/resume` |
 | MongoDB timeout on startup | Network or IP allow-list (Atlas) | Check the Atlas network access list, or unset `MONGODB_URI` to run in memory |
 | Windows: `curl` errors about parameters | PowerShell's `curl` alias | Use `Invoke-RestMethod` or `curl.exe` |
 | Windows: `ZoneInfoNotFoundError` | Missing time-zone data | Run `uv sync` again; `tzdata` is installed automatically on Windows |
-| Port 8000 in use | Another server is running | `uv run uvicorn chat:app --reload --port 8001` |
+| Port 8000 in use | Another server is running | `uv run python run.py --reload --port 8001` |
 
 ## Status and limitations
 

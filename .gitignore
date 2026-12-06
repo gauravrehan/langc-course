@@ -9,7 +9,6 @@ wheels/
 # Virtual environments
 .venv
 
-# env vars
+# Secrets: never commit a .env file if one is ever created
 .env
-.env.example
 

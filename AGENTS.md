@@ -18,9 +18,10 @@ These apply to every task.
 
 ### 2. Secrets stay out of git and out of output
 
-`.env` holds credentials such as `MONGODB_URI`.
+The only secret is the MongoDB connection string (`MONGODB_URI`). There is deliberately **no `.env` file**: the connection string is typed at startup (hidden prompt) or supplied as an environment variable by the user's tools.
 
-- Never stage, commit or push it, and never copy its values into code, docs, tests, commit messages or logs.
+- Never write the connection string into code, docs, tests, commit messages, logs or command lines, and never print its value.
+- Don't reintroduce `.env` files or `python-dotenv`. If a stray `.env` appears, never stage or commit it (it stays in `.gitignore`).
 - Do not use `git add .`, `git add -A` or `git commit -a`. Stage files by name and check `git status` before committing.
 
 ### 3. PAT data is synthetic only
@@ -71,6 +72,8 @@ Stack:
 ## Repository map
 
 ```
+run.py                  API launcher: startup options + hidden MongoDB prompt, then uvicorn
+startup.py              Shared startup settings (configure(), argparse options)
 chat.py                 FastAPI app; /chat endpoints; mounts pat.api.router
 chat_graph.py           Chat StateGraph, module-level llm, checkpointer selection
 chat_models.py          Chat request models
@@ -110,11 +113,12 @@ The same commands work on Mac and Windows.
 
 ```bash
 uv sync                                                # install deps (creates .venv)
-uv run uvicorn chat:app --reload                       # run the API on :8000 (docs at /docs)
+uv run python run.py --reload                          # run the API on :8000 (docs at /docs); asks for the MongoDB string
+uv run python run.py --reload --in-memory              # same, without MongoDB and without asking
 uv run python -m unittest discover -s tests            # all tests, offline (~10 s)
 uv run python -m unittest tests.test_pat_monitor       # one file
 uv run python -m unittest tests.test_chat_workflow.ChatWorkflowTests.test_evidence_modes   # one test
-uv run python -m pat.seed                              # load synthetic PAT data into MongoDB
+uv run python -m pat.seed                              # load synthetic PAT data into MongoDB (asks for the string)
 uv run python -m pat.seed --in-flight-only             # refresh demo PATs only
 ollama serve                                           # local LLM, needed only for live runs
 ```
@@ -125,15 +129,24 @@ On Windows PowerShell, use `Invoke-RestMethod` or `curl.exe` for HTTP calls, bec
 
 ## Configuration
 
-Settings come from `.env`, loaded with `python-dotenv`. A template is in `README.md`.
+There is no `.env` file. Settings are environment variables, set at startup by `startup.configure()`:
 
-| Variable | Default | Used by |
-|---|---|---|
-| `MONGODB_URI` | unset → in-memory | `chat_graph.py` checkpointer; `pat/repository.py` |
-| `MONGODB_DATABASE` | `langgraph_chat` | Both |
-| `MONGODB_TIMEOUT_MS` | `5000` | Both |
-| `PAT_LLM_PROVIDER` | `ollama` | `pat/llm.py` (any `init_chat_model` provider) |
-| `PAT_LLM_MODEL` | `llama3.2:latest` | `pat/llm.py` |
+- **`run.py`** (the API launcher) and **`pat/seed.py`** call it.
+- **The secret:** if `MONGODB_URI` isn't already in the environment and stdin is a terminal, `configure()` asks for it with `getpass` (hidden). An empty answer means in-memory storage.
+- **Non-secret settings** are command-line options that `configure()` copies into the environment.
+- **Read once:** modules read the environment once, at import time (`chat_graph.py`) or on first use (`pat/repository.py`, `pat/llm.py`). That is why `configure()` must run before `chat` is imported; `run.py` passes uvicorn the import string `"chat:app"`.
+
+| Variable | Set by | Default | Used by |
+|---|---|---|---|
+| `MONGODB_URI` | hidden prompt, or the user's environment | unset → in-memory | `chat_graph.py` checkpointer; `pat/repository.py` |
+| `MONGODB_DATABASE` | `--mongodb-database` | `langgraph_chat` | Both |
+| `MONGODB_TIMEOUT_MS` | `--mongodb-timeout-ms` | `5000` | Both |
+| `PAT_LLM_PROVIDER` | `--llm-provider` | `ollama` | `pat/llm.py` (any `init_chat_model` provider) |
+| `PAT_LLM_MODEL` | `--llm-model` | `llama3.2:latest` | `pat/llm.py` |
+
+To add a setting: add an option in `startup.add_arguments()`, map it in `configure()`, read it with `os.getenv` where it is used, and document it in `README.md`. Never add a command-line option for a secret; secrets go through the hidden prompt or the environment.
+
+Agents can't answer the hidden prompt. For live runs, use `--in-memory`, or let the user start the server themselves.
 
 The chat feature's model is hard-coded in `chat_graph.py`. The user plans to replace Ollama with a hosted model later, so don't spend effort tuning for Ollama.
 
