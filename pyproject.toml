@@ -12,5 +12,6 @@ dependencies = [
     "langgraph>=1.2.9",
     "langgraph-checkpoint-mongodb>=0.5.1",
     "python-dotenv>=1.2.2",
+    "tzdata>=2026.6 ; sys_platform == 'win32'",
     "uvicorn[standard]>=0.30.0",
 ]

@@ -3,7 +3,10 @@
     "deny": [
       "Read(./learn/**)",
       "Edit(./learn/**)",
-      "Write(./learn/**)"
+      "Write(./learn/**)",
+      "Read(./.env)",
+      "Edit(./.env)",
+      "Write(./.env)"
     ]
   }
 }
