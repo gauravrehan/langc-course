@@ -14,6 +14,7 @@ import os
 
 import uvicorn
 
+from llm_service import llm_model, llm_provider
 from logging_config import build_config, setup_logging
 from startup import add_arguments, configure
 
@@ -32,11 +33,11 @@ def main() -> None:
     log_settings = setup_logging()
     logger.info(
         "Starting API on http://%s:%d (reload=%s); storage=%s; database=%s; "
-        "PAT LLM=%s/%s; logs: level=%s file=%s format=%s",
+        "LLM (chat + PAT)=%s/%s; logs: level=%s file=%s format=%s",
         args.host, args.port, args.reload,
         "MongoDB" if storage == "mongodb" else "in memory (lost on restart)",
         os.getenv("MONGODB_DATABASE", "langgraph_chat") if storage == "mongodb" else "-",
-        os.getenv("PAT_LLM_PROVIDER", "ollama"), os.getenv("PAT_LLM_MODEL", "llama3.2:latest"),
+        llm_provider(), llm_model(),
         log_settings["level"], log_settings["file"], log_settings["format"],
     )
     # The reloader's worker processes inherit these environment variables, and

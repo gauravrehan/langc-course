@@ -1,8 +1,8 @@
 """The LLM used by the PAT graphs.
 
 Every LLM call goes through this module, so tests can patch `pat.llm.llm`
-with a fake. The model is configurable through PAT_LLM_PROVIDER and
-PAT_LLM_MODEL, so moving to another provider is a configuration change.
+with a fake. The model is the one configured for the whole app
+(--llm-provider / --llm-model, see llm_service), shared with the chat feature.
 
 There are no fallbacks: an unreachable LLM raises LLMUnavailableError, and an
 answer that keeps failing its checks raises LLMOutputError (see llm_service).
@@ -10,31 +10,33 @@ answer that keeps failing its checks raises LLMOutputError (see llm_service).
 
 import json
 import logging
-import os
 from typing import Any, Callable, TypeVar
 
-from langchain.chat_models import init_chat_model
 from pydantic import BaseModel
 
-from llm_service import call_with_retries, chat_model_kwargs, check_llm, ensure_llm_available
+from llm_service import (
+    call_with_retries,
+    check_llm,
+    create_chat_model,
+    ensure_configured_llm_available,
+    llm_model,
+    llm_provider,
+)
 
 logger = logging.getLogger(__name__)
 
-PROVIDER = os.getenv("PAT_LLM_PROVIDER", "ollama")
-MODEL = os.getenv("PAT_LLM_MODEL", "llama3.2:latest")
-
-llm = init_chat_model(MODEL, model_provider=PROVIDER, temperature=0, **chat_model_kwargs(PROVIDER))
+llm = create_chat_model()
 
 Schema = TypeVar("Schema", bound=BaseModel)
 
 
 def ensure_available() -> None:
     """Fail fast (LLMUnavailableError) before starting work that needs the LLM."""
-    ensure_llm_available(PROVIDER, MODEL)
+    ensure_configured_llm_available()
 
 
 def status() -> dict[str, Any]:
-    return check_llm(PROVIDER, MODEL)
+    return check_llm(llm_provider(), llm_model())
 
 
 def invoke_structured(

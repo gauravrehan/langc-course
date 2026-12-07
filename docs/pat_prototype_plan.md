@@ -2,7 +2,7 @@
 
 ## Status
 
-Last updated 2026-11-24, branch `feature/prototype`.
+Last updated 2026-12-06, branch `feature/prototype`. This document describes the prototype as built. Section 15 logs how it changed from the original plan.
 
 | Milestone | Status |
 |---|---|
@@ -11,22 +11,9 @@ Last updated 2026-11-24, branch `feature/prototype`.
 | M3 Submission Advisor graph and `/pat/advise` | Done |
 | M4 Approval Intelligence Agent graph, tick/events/health/resume | Done |
 | M5 Notifications (stored + logged), monitor run, demo scenarios | Done |
+| Hardening: no fallbacks, `/health`, logging, startup without `.env`, one configurable LLM | Done |
 | M6 Reply interpretation, learning loop, backtest script | Not started |
 | Teams delivery | Future |
-
-Changes from the original plan, found while building:
-
-- Synthetic data models deferred reviews, last-minute rushes and occasionally missed (stalled) PATs. Result: about 2.5% terminations (about 70% blocked at CG) and about 18% last-minute approvals. Terminations are higher than the proposal's 1% so the model has enough failure cases to learn from.
-- Gate-duration groups also use a complexity flag (sovereign entities or 3+ securities), and terminated PATs are kept as censored samples.
-- Extra guardrails: a critical PAT always notifies at least the submitter, urgency has a floor by health, and any "N hours left" phrase must match the real time left.
-- The agent's facts start with plain-English key facts, because the small local model confused "hours pending" with "hours left".
-- Endpoints added: `GET /pat` (list) and `GET /pat/{id}/coverage`.
-- **No fallbacks (2026-12):** at the user's request, every template, default and "run all tools" fallback was removed, in the PAT graphs and the chat graph.
-  - An unreachable LLM, a missing model or a timeout fails fast with 503, checked before any work starts.
-  - An answer that fails its checks is retried with feedback twice, then fails with 502 naming the step.
-  - `GET /health` reports the LLM and MongoDB.
-  - The `validate_signals` and `validate_output` nodes were folded into the LLM nodes' retry checks.
-  - Sections 6–7, 9 and 12 below describe the original fallback design; `docs/pat_workflows.md` shows the current graphs.
 
 ## 1. Goal and scope
 
@@ -35,9 +22,12 @@ Build a working prototype of the two capabilities in the PAT AI Intelligence pro
 - **Submission Advisor**: before a PAT is submitted, predict the approval outlook, explain the risks and recommend actions.
 - **Approval Intelligence Agent**: after submission, monitor the PAT, reason about its risk, choose an intervention and draft a notification message.
 
-**Design rule:** LLM nodes do the understanding, reasoning, decisions and writing. Code computes the numbers (probabilities, durations, countdowns, gate states) and checks every LLM output before it is used.
+**Design rules:**
 
-**In scope:** synthetic data stored in MongoDB, a prediction engine, two LangGraph graphs, REST endpoints, channel-neutral notification payloads, and offline tests.
+- **LLM nodes reason and write; code computes.** LLM nodes do the understanding, reasoning, decisions and writing. Code computes the numbers (probabilities, durations, countdowns, gate states) and checks every LLM output before it is used.
+- **No fallbacks.** If the LLM is unreachable, the request fails with 503. If an answer keeps failing its checks after retries, the request fails with 502. Code never substitutes its own text for an LLM answer.
+
+**In scope:** synthetic data stored in MongoDB, a prediction engine, two LangGraph graphs, REST endpoints, channel-neutral notification payloads, health check, logging, and offline tests.
 
 **Out of scope:** real PAT data, Teams or email delivery (left as an extension point, see section 8), authentication, and a front-end UI.
 
@@ -45,37 +35,44 @@ Build a working prototype of the two capabilities in the PAT AI Intelligence pro
 
 | Topic | Decision |
 |---|---|
-| Code layout | New `pat/` package |
-| Storage | MongoDB for PAT data, with an in-memory fallback for tests and for running without `MONGODB_URI` |
+| Code layout | New `pat/` package, plus shared modules at the repo root (`llm_service.py`, `logging_config.py`, `startup.py`, `run.py`) |
+| Storage | MongoDB for PAT data. Without a connection string, in-memory storage, used by tests and offline runs |
+| Secrets | No `.env` file. The MongoDB connection string is entered at startup through a hidden prompt, or taken from the environment |
 | Delivery | No Teams integration yet. The agent produces a notification payload and stores it; a `Notifier` interface leaves room for Teams later |
-| LLM | Keep the local model (`llama3.2` via Ollama). The model is configured in one place so the provider can change later |
+| LLM | One model for chat and PAT, set with `--llm-provider` / `--llm-model`. Default: Ollama `qwen2.5:1.5b` (fits 8 GB RAM). A hosted model is planned later |
+| Failures | No fallbacks: 503 when the LLM is unavailable, 502 after retries when an answer fails its checks |
 
 ## 2. Code layout
 
-The existing chat flow changes by one line.
-
 ```
+run.py               # API launcher: startup options, hidden MongoDB prompt, logging, uvicorn
+startup.py           # shared startup options and configure()
+llm_service.py       # the configured LLM (create_chat_model), availability check, 503/502 errors, retry helper
+logging_config.py    # console + rotating logs/app.log, request ids, text/JSON
+chat.py              # FastAPI app: /chat, /health, error handlers, request logging; mounts /pat
 pat/
-  models.py          # Pydantic: PatRequest, GateEvent, Outlook, Health, Intervention, Notification, ...
+  models.py          # Pydantic: PatRequest, GateEvent, Outlook, HealthAssessment, InterventionRecord, Notification, ...
   repository.py      # PatRepository interface; MongoPatRepository + InMemoryPatRepository
-  data.py            # synthetic history generator
+  data.py            # synthetic history and in-flight generator, demo scenarios
   seed.py            # CLI: generate synthetic data and load it into MongoDB
-  predict.py         # gate-duration model, Monte Carlo outlook, similar-PAT lookup
-  tools.py           # LangChain @tool wrappers over predict/repository (for the agent)
-  llm.py             # module-level llm + structured-output builders (patchable in tests)
-  guards.py          # grounding checks, action allowlist, policy rules
+  clock.py           # coverage hours, time buckets, business-hour arithmetic
+  config.py          # loads pat_config.json
+  predict.py         # gate-duration model, Monte Carlo outlook, similar PATs, risk drivers (no LLM)
+  tools.py           # agent tools bound to one PAT and time
+  llm.py             # PAT access to the configured LLM (invoke_structured, bind_tools)
+  guards.py          # checks on LLM text: numbers, gates, entities, time left
   advisor_graph.py   # Submission Advisor StateGraph
   monitor_graph.py   # Approval Intelligence Agent StateGraph
-  notify.py          # Notification payload builder + Notifier interface (LogNotifier for now)
+  notify.py          # Notifier interface; LogNotifier for now
+  runtime.py         # PatContext passed as LangGraph runtime context
   api.py             # FastAPI APIRouter: /pat/...
-  pat_config.json    # gates, thresholds, action catalogue, approval-group coverage calendar
-tests/test_pat_predict.py
-tests/test_pat_advisor.py
-tests/test_pat_monitor.py
-docs/pat_prototype_plan.md
+  pat_config.json    # gates, gate paths, regions, coverage hours, thresholds, action catalogues
+tests/               # test_pat_predict, test_pat_advisor, test_pat_monitor, test_pat_api, test_llm_service, pat_fakes
+docs/                # this plan, pat_workflows.md (flowcharts)
+postman/             # Postman collection for every endpoint
 ```
 
-`chat.py` gains only `app.include_router(pat_router)`. Both graphs reuse the checkpointer from `chat_graph.py`.
+`chat.py` mounts the PAT router. The monitor graph reuses the checkpointer from `chat_graph.py`.
 
 ## 3. Storage (MongoDB)
 
@@ -85,119 +82,155 @@ Same database as the checkpointer (`MONGODB_DATABASE`), with separate collection
 |---|---|
 | `pat_history` | Synthetic historical PATs with their full gate journeys (used for prediction and similar-case lookup) |
 | `pat_requests` | In-flight PATs submitted through the API |
-| `pat_gate_events` | Workflow events (gate started or approved, reminder sent, terminated) |
-| `pat_interventions` | Agent decisions: inputs, tool calls, reasoning, chosen action, notification payload |
-| `pat_lessons` | Learning-loop post-mortems (stretch goal) |
+| `pat_gate_events` | Workflow events (submitted, gate approved, reminder sent, terminated, approved) |
+| `pat_interventions` | Agent decisions: assessment, tool calls, proposed and final action, policy notes, outcome, notification |
+| `pat_lessons` | Reserved for the learning loop (M6) |
 
-- `repository.py` defines a `PatRepository` interface. `MongoPatRepository` is used when `MONGODB_URI` is set; otherwise `InMemoryPatRepository` is used. This matches how the checkpointer is chosen.
-- Tests always use the in-memory repository, so they stay offline.
-- `uv run python -m pat.seed` generates the synthetic history and loads it. It is idempotent: it clears and reloads the PAT collections only, never the checkpoint collections.
-- Indexes: `pat_history` on `(event_type, region)` and `submitted_at`; `pat_gate_events` on `(pat_id, timestamp)`; `pat_interventions` on `(pat_id, created_at)`.
-- The prediction engine loads `pat_history` into memory once at startup. At about 5,000 records this is fast and keeps the prediction functions pure.
+- **Repository:** `repository.py` defines a `PatRepository` interface. `MongoPatRepository` is used when a connection string is given; otherwise `InMemoryPatRepository`, which the API seeds automatically on first use.
+- **Tests:** always use the in-memory repository, so they stay offline.
+- **Seeding:** `uv run python -m pat.seed` asks for the connection string, generates the synthetic data and loads it. It replaces the PAT collections only, never the checkpoint collections. `--in-flight-only` refreshes the demo PATs.
+- **Indexes:** `pat_history` on `(event_type, region)` and `submitted_at`; `pat_gate_events` on `(pat_id, timestamp)`; `pat_interventions` on `(pat_id, created_at)`.
+- **Prediction data:** the prediction engine loads `pat_history` into memory once when the API starts. Restart after reseeding history.
 
 ## 4. Data model (synthetic)
 
-- **PatRequest:** id, title, description (free text), event type (media / conference / client / internal), region, city and time zone, event time, submit time, speaker role, securities and issuers mentioned, sovereign entities.
-- **Gate journey:** ordered gates (RM, SA, CG, CC), each with a status, start and end time, and reminders sent.
-- **Generator patterns:** CG is slow under high queue load; weekends and after-hours are slow; media events and sovereign entities add review time; about 20% of PATs are submitted late. This should roughly reproduce the proposal's shape: about 20% of approvals in the last 3 hours and under 1% terminations.
-- **Volume:** about 5,000 historical PATs plus about 20 in-flight demo PATs at different risk levels. A fixed random seed makes it reproducible.
+- **PatRequest:** title, description (free text), event type (media / conference / client / internal), region, city, event time, speaker role, submitter, securities, sovereign entities, cross-region flag. An in-flight `Pat` adds id, submit time, status and gates.
+- **Gate journey:** ordered gates (RM, SA, CG, plus CC for media), each with a status, start and end time, and reminders sent.
+- **Generator patterns:**
+  - CG is slow under high queue load.
+  - Weekends and after-hours are slow.
+  - Media events and sovereign entities add review time.
+  - About 20% of PATs are submitted late.
+  - Reviewers defer far-off PATs and rush urgent ones, and a few PATs are missed in the queue (stalled).
+  - Result: about 2.5% terminations (about 70% blocked at CG) and about 18% last-minute approvals.
+- **Volume:**
+  - About 5,000 historical PATs (fixed seed, reproducible).
+  - 20 in-flight PATs. The first three are fixed demo scenarios: critical, at risk and on track.
 
 ## 5. Prediction engine (`predict.py`, code only, no LLM)
 
-- `gate_duration_distribution(gate, segment)`: empirical durations for each segment (event type × weekday/hour bucket × queue-load band), falling back to coarser segments when data is thin.
-- `simulate_outlook(pat, now)`: Monte Carlo over the remaining gates. Returns `P(complete before deadline)`, the P50 and P90 ETA, and confidence based on sample size.
-- `similar_pats(pat, k)`: nearest neighbours on the encoded features. Returns the matches plus their on-time rate and median approval time.
-- `blocking_gate(pat)` and `time_remaining(pat)`: computed deterministically from gate state.
-- These functions are wrapped as LangChain tools in `tools.py` so the agent can call them.
+- **Gate durations:**
+  - Grouped by gate, event type, time bucket, queue load and complexity, falling back to coarser groups when data is thin.
+  - Matched on hours-to-event at gate start.
+  - Terminated PATs are kept as censored samples.
+  - A gate that has run longer than almost all similar cases is treated as stalled.
+- **Outlook:** Monte Carlo over the remaining gates gives the chance of finishing before the event, the P50 and P90 ETA, and a confidence level. It is seeded per PAT and time, so results are reproducible.
+- **Similar PATs:** a weighted feature distance gives the nearest neighbours, with their on-time rate, last-minute rate, median approval time and slowest gate.
+- **Live facts:** current queue load per gate, blocking gate, time remaining, approver coverage, and candidate risk drivers.
+- **Agent access:** these are wrapped as tools in `tools.py` so the agent can call them.
 
 ## 6. Graph A: Submission Advisor
 
 ```
-extract_signals      LLM  structured output: topics, securities, sovereigns, media?, cross-region?
-validate_signals     code every entity must appear in the request text (reuse the evidence-match idea)
-compute_outlook      code probability, ETA, expected journey, similar PATs
-assess_risk          LLM  ranked risk drivers + impact, citing only provided facts
-recommend_actions    LLM  pick from action catalogue: before-submit / after-submit
-summarise            LLM  "AI Summary" paragraph + suggested monitoring preferences
-validate_output      code numbers/gates in text match computed facts; else retry once, then fall back to template
-respond              code AdvisorResponse
+extract_signals      LLM  securities, sovereign entities, sensitive topics
+                          check: every name appears in the request text
+compute_outlook      code probability, ETA, expected journey, similar PATs, candidate risk drivers
+assess_risk          LLM  rank the computed risk drivers + explain each
+                          check: numbers and gates come from the facts, not empty
+recommend_actions    LLM  pick from the action catalogue (before / after submit) with reasons
+                          check: grounded, at least one action
+summarise            LLM  "AI Summary" paragraph
+                          check: grounded, not empty
+respond              code AdvisorResponse + suggested monitoring preferences
 ```
 
-It is a single pass with no interrupts, run with `POST /pat/advise`.
+It is a single pass with no interrupts, run with `POST /pat/advise`. Each LLM check failure is retried with feedback (up to 2 retries), then the request fails with 502.
 
 ## 7. Graph B: Approval Intelligence Agent (one thread per PAT, `thread_id = "pat:<id>"`)
 
 ```
-load_state           code current PAT, gate events, prior interventions (from repository + checkpoint)
-agent_reason         LLM + tools (ReAct loop, max N steps):
+load_state           code current PAT; terminate if the event has passed; key facts
+agent_reason         LLM + tools (ReAct loop, max 4 tool steps, must call at least one tool):
                        get_gate_status, predict_remaining_time, get_reminder_history,
-                       get_similar_cases, get_group_coverage, get_past_lessons
-assess_health        LLM  structured: health (on_track/at_risk/critical), blocker, explanation
-                     code overrides health if it contradicts computed probability bands
-choose_intervention  LLM  structured: action ∈ allowlist, target, urgency, reason
-policy_check         code rate limits, quiet hours, dedupe, max escalations
-  ├─ no action    → record
-  ├─ escalate     → interrupt() for human confirmation (reuses the existing HITL pattern)
-  └─ notify/nudge → draft_message
-draft_message        LLM  notification title/body + optional note to the approval group
-emit_notification    code build Notification payload, hand to Notifier (LogNotifier for now)
-record               code store intervention in pat_interventions (audit trail)
+                       get_similar_cases, get_group_coverage, get_queue_status,
+                       get_intervention_history
+assess_health        LLM  health (on_track/at_risk/critical) + explanation
+                          check: grounded, correct "hours left"
+                          rule: may be one level more severe than the statistics, never less
+choose_intervention  LLM  action from the allowlist, urgency, reason (check: grounded)
+policy_check         code no alerts when on track; critical always notifies; escalation only when
+                          critical; cooldowns; coverage hours; urgency floor
+  ├─ no action / suppressed → record
+  ├─ escalate               → confirm_escalation: interrupt() for a person
+  │                             → classify_escalation_reply (LLM) → draft_message | record | ask again
+  └─ notify / nudge         → draft_message
+draft_message        LLM  title, body, next steps (check: grounded, correct "hours left")
+emit_notification    code Notification payload to the Notifier (LogNotifier for now)
+record               code store InterventionRecord (audit trail)
 ```
 
 How it gets triggered:
 
-- `POST /pat/{id}/tick` runs one monitoring pass by hand.
-- `POST /pat/monitor/run` runs a pass over every in-flight PAT, for demos.
+- `POST /pat/{id}/tick` runs one monitoring pass.
+- `POST /pat/{id}/resume` answers an escalation question.
+- `POST /pat/monitor/run` runs a pass over every in-flight PAT. A PAT that fails is reported as `failed` and the others continue.
 - `POST /pat/{id}/events` feeds in workflow changes (gate approved, reminder sent).
 
-**Reply interpretation (stretch goal):** `POST /pat/{id}/reply` uses the LLM to classify a free-text approver or submitter reply into an intent (OOO, needs info, will review by X, approved elsewhere). That intent updates the state and starts a new tick.
+A failed run records nothing and sends nothing, and the next tick starts cleanly. Flowcharts are in `docs/pat_workflows.md`.
+
+**Reply interpretation (M6, not built):** `POST /pat/{id}/reply` would use the LLM to classify a free-text approver or submitter reply into an intent (OOO, needs info, will review by X, approved elsewhere).
 
 ## 8. Notifications (future delivery integration)
 
-- `Notification` is a channel-neutral model: PAT id, health, termination risk, time remaining, blocker, explanation, recommended next steps, reminder history, and action links.
-- `Notifier` is a small interface (`send(notification) -> DeliveryResult`). The only implementation for now is `LogNotifier`, which logs the payload and marks it as stored.
-- Every notification is saved with its intervention in `pat_interventions` and can be read with `GET /pat/{id}/notifications`.
-- **Future:** a `TeamsNotifier` maps `Notification` to an Adaptive Card and posts it through a webhook or bot. Email or other channels plug in the same way. No graph changes are needed.
+- **The payload:** `Notification` is a channel-neutral model: PAT id, audience, recipient, urgency, title, body, health, termination risk, time remaining, blocking gate, recommended steps, reminder count, and links.
+- **The interface:** `Notifier` has one method, `send(notification)`. The only implementation for now is `LogNotifier`, which logs it.
+- **Storage:** every notification is saved with its intervention in `pat_interventions` and can be read with `GET /pat/{id}/notifications`.
+- **Future:** a `TeamsNotifier` maps `Notification` to an Adaptive Card and posts it through a webhook or bot. Other channels plug in the same way, with no graph changes.
 
-## 9. Learning loop (stretch goal)
+## 9. Learning loop (M6, not built)
 
-When a PAT reaches a final state, an LLM node writes a structured post-mortem: root cause, the gate that blocked it, which intervention helped, and a lesson. These are stored in `pat_lessons` and returned by `get_past_lessons` for similar PATs.
+When a PAT reaches a final state, an LLM node would write a structured post-mortem: root cause, the gate that blocked it, which intervention helped, and a lesson. These would be stored in `pat_lessons` and offered to the agent for similar PATs.
 
 ## 10. API summary
 
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/pat/advise` | Submission Advisor outlook |
-| POST | `/pat` | Submit a PAT (stored, starts monitoring) |
+| GET | `/pat` | In-flight PATs (`?status=all` for every PAT) |
+| POST | `/pat` | Submit a PAT |
 | POST | `/pat/{id}/events` | Workflow state change |
-| POST | `/pat/{id}/tick` | Run the agent once |
+| POST | `/pat/{id}/tick` | Run the agent once (optional `asOf`) |
 | POST | `/pat/{id}/resume` | Confirm or cancel an escalation (interrupt) |
 | POST | `/pat/monitor/run` | Run the agent over all in-flight PATs |
-| GET | `/pat/{id}/health` | Latest health, blocker, countdown, explanation, history |
+| GET | `/pat/{id}/health` | Outlook, blocker, countdown, decision history, pending question |
 | GET | `/pat/{id}/notifications` | Notification payloads produced for this PAT |
+| GET | `/pat/{id}/coverage` | Whether the blocking approval group is working now |
+| GET | `/health` | LLM and MongoDB status (200 ok, 503 unavailable) |
+
+LLM-backed endpoints return 503 `llm_unavailable` or 502 `llm_invalid_output`. Error bodies include a `requestId` for finding the request in the logs.
 
 ## 11. Guardrails
 
-- **Grounding:** numbers, gate names and entities in LLM output must match the given facts, or the output is rejected.
+- **Grounding:** numbers, gate names and entities in LLM output must come from the given facts, and any "hours left" phrase must match the real time left.
+- **Retry, then fail:** a rejected answer is retried with feedback up to 2 times, then the request fails with 502. There are no templates or defaults.
+- **Fail fast:** an unreachable LLM or missing model returns 503 before any work starts. Calls time out after `LLM_TIMEOUT_S` (default 120 s).
 - **Allowlist:** the LLM chooses actions only from `pat_config.json`. It can never approve a PAT or change a gate.
-- **Code overrides:** health and policy are checked in code, and code wins any conflict.
+- **Code rules:** the health severity rule and `policy_check` apply deterministic rules to valid LLM decisions. These are rules, not fallbacks.
 - **Human in the loop:** escalations go through `interrupt()`.
-- **Bounded loops:** the ReAct loop has a step limit, and the agent falls back to a deterministic template if the LLM fails.
-- **Audit trail:** every decision is stored with its inputs, the tool calls made and the reasoning.
+- **Bounded loops:** the ReAct loop has a step limit, and the agent must call at least one tool.
+- **Audit trail:** every decision is stored with the assessment, the tool calls, the proposed and final action and the policy notes. Every step is logged with the request id.
 
 ## 12. LLM setup
 
-- `pat/llm.py` builds the model from environment variables (`PAT_LLM_PROVIDER`, `PAT_LLM_MODEL`), defaulting to `llama3.2:latest` on Ollama.
-- Structured outputs use `with_structured_output(..., method="json_schema")`, like the chat graph.
-- **Local-model limitation:** small local models are unreliable at multi-step tool calling. If tool calls fail or are malformed, `agent_reason` falls back to one pass that pre-computes all tool results in code and gives them to the LLM as context. The LLM still assesses health, chooses the intervention and writes the message.
+- **One model for both features:** `llm_service.create_chat_model()` builds the one configured model, used by chat (`chat_graph.py`) and PAT (`pat/llm.py`).
+  - Choose it at startup with `--llm-provider` and `--llm-model`, or the `LLM_PROVIDER` and `LLM_MODEL` environment variables.
+  - Default: Ollama `qwen2.5:1.5b`.
+- **Calls:** structured outputs use `with_structured_output(..., method="json_schema")`, and the agent uses `bind_tools`. Every call goes through `llm_service.call_with_retries`.
+- **Local-model limitation:** small models fail checks more often, which shows up as 502s; and `qwen2.5:1.5b` often doesn't recognise chat actions. A larger model (`qwen2.5:3b`) or a hosted one should fix this.
 
-## 13. Testing (offline, same approach as the existing tests)
+## 13. Testing (offline)
 
-- Tests clear `MONGODB_URI` before import and use `InMemoryPatRepository` and `InMemorySaver`.
+- **Setup:** tests clear `MONGODB_URI` before import and use `InMemoryPatRepository` and `InMemorySaver`. A fake LLM is patched into `pat.llm.llm`; API tests patch the availability check.
 - **Prediction:** deterministic seed, plus checks that the outputs look right (late submissions get a lower probability, CG blocks under load).
-- **Graphs:** patch `pat.llm` with fakes returning scripted structured outputs and tool calls.
-- **Guardrail tests:** an invented number is rejected; an action outside the allowlist is blocked; a duplicate notification is suppressed; an escalation pauses at the interrupt; a failed tool call falls back to the single-pass path.
-- **Backtest script (no CI):** replay the history and report calibration (Brier score), how far ahead of termination alerts fire, and alert precision.
+- **Graphs and guardrails:**
+  - An invented name or number is retried, then fails with 502.
+  - An unreachable LLM fails at once.
+  - The agent must call a tool.
+  - Policy overrides work, and a duplicate notification is suppressed.
+  - An escalation pauses at the interrupt.
+  - A failed run leaves the next tick clean.
+- **API:** 503 and 502 responses, `/health`, and request ids in headers, logs and error bodies.
+- **Backtest script (M6, not built):** replay the history and report calibration (Brier score), how far ahead of termination alerts fire, and alert precision.
 
 ## 14. Milestones
 
@@ -206,7 +239,24 @@ When a PAT reaches a final state, an LLM node writes a structured post-mortem: r
 | M1 | `models`, `repository` (Mongo + in-memory), `data`, `seed` | Synthetic history loads into MongoDB and reproduces the proposal's patterns; tests pass |
 | M2 | `predict` + `tools` | Outlook, similar PATs and blocker computed; unit tests pass |
 | M3 | Advisor graph + `/pat/advise` | Grounded advisor response end to end with the local LLM; fake-LLM tests pass |
-| M4 | Agent graph + tick/events/health/resume | Agent reasons (with tool loop or fallback), chooses an action, checks policy, handles the interrupt |
-| M5 | `notify` + monitor run + demo script | Demo shows a PAT moving from on-track to at-risk to intervention, with stored notifications |
+| M4 | Agent graph + tick/events/health/resume | Agent reasons with tools, chooses an action, checks policy, handles the interrupt |
+| M5 | `notify` + monitor run + demo scenarios | Demo shows PATs at different risk levels, with stored notifications |
 | M6 (stretch) | Reply interpretation, learning loop, backtest | Lessons are reused; backtest metrics reported |
 | Future | `TeamsNotifier` | Notifications delivered to Teams as Adaptive Cards |
+
+## 15. Decision log (changes from the original plan)
+
+- **2026-11, synthetic data:** it models deferred reviews, last-minute rushes and stalled PATs. Terminations are about 2.5%, higher than the proposal's 1%, so the model has enough failure cases to learn from.
+- **2026-11, prediction:** gate-duration groups gained a complexity flag (sovereign entities or 3+ securities), and terminated PATs are kept as censored samples. Without them, stuck PATs looked safe.
+- **2026-11, guardrails:** a critical PAT always notifies at least the submitter, urgency has a floor by health, and any "N hours left" phrase must match the real time left.
+- **2026-11, agent facts:** the agent's facts start with plain-English key facts, because a small local model confused "hours pending" with "hours left".
+- **2026-11, endpoints:** `GET /pat` and `GET /pat/{id}/coverage` were added.
+- **2026-12, no `.env` file:** the MongoDB connection string is entered through a hidden prompt at startup; `python-dotenv` was removed.
+- **2026-12, no fallbacks:** every template, default and "run all tools" fallback was removed, in PAT and chat.
+  - The original plan had them; at the user's request, failures are now surfaced instead: 503 for an unavailable LLM, 502 after retries.
+  - `GET /health` was added.
+  - The original `validate_signals` and `validate_output` nodes became retry checks inside the LLM nodes.
+- **2026-12, logging:** central logging with request ids, a rotating log file, and INFO lines for every decision.
+- **2026-12, one LLM setting:** the chat feature's hard-coded model was removed, and both features use one configured model.
+  - The default changed from `llama3.2` (about 2 GB RAM) to `qwen2.5:1.5b` (about 1 GB), to fit an 8 GB Mac.
+  - Trade-off: faster and better on the critical demo PAT, but weaker at chat tool selection.

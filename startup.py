@@ -36,8 +36,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Don't use MongoDB and don't ask for a connection string.",
     )
     add_mongodb_arguments(parser)
-    parser.add_argument("--llm-provider", help="LLM provider for the PAT graphs (default: ollama).")
-    parser.add_argument("--llm-model", help="LLM model for the PAT graphs (default: llama3.2:latest).")
+    parser.add_argument("--llm-provider", help="LLM provider for chat and PAT (default: ollama).")
+    parser.add_argument("--llm-model", help="LLM model for chat and PAT (default: qwen2.5:1.5b).")
     add_logging_arguments(parser)
 
 
@@ -51,8 +51,8 @@ def configure(args: argparse.Namespace, ask: bool = True) -> str:
     options = {
         "MONGODB_DATABASE": getattr(args, "mongodb_database", None),
         "MONGODB_TIMEOUT_MS": getattr(args, "mongodb_timeout_ms", None),
-        "PAT_LLM_PROVIDER": getattr(args, "llm_provider", None),
-        "PAT_LLM_MODEL": getattr(args, "llm_model", None),
+        "LLM_PROVIDER": getattr(args, "llm_provider", None),
+        "LLM_MODEL": getattr(args, "llm_model", None),
         "LOG_LEVEL": getattr(args, "log_level", None),
         "LOG_FILE": "" if getattr(args, "no_log_file", False) else getattr(args, "log_file", None),
         "LOG_FORMAT": getattr(args, "log_format", None),

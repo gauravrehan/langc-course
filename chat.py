@@ -10,8 +10,6 @@ from fastapi.responses import JSONResponse
 
 import chat_graph
 from chat_graph import (
-    CHAT_LLM_MODEL,
-    CHAT_LLM_PROVIDER,
     ensure_chat_llm_available,
     get_chat_state,
     resume_chat,
@@ -19,9 +17,8 @@ from chat_graph import (
 )
 from chat_models import ChatMessageRequest, ChatRequest
 from chat_response import ChatResponse
-from llm_service import LLMOutputError, LLMUnavailableError, check_llm
+from llm_service import LLMOutputError, LLMUnavailableError, check_llm, llm_model, llm_provider
 from logging_config import request_id_var, setup_logging
-from pat import llm as pat_llm
 from pat.api import router as pat_router
 
 logger = logging.getLogger(__name__)
@@ -31,11 +28,11 @@ logger = logging.getLogger(__name__)
 async def lifespan(_app: FastAPI):
     """Configure logging when the server starts and log what it is connected to."""
     settings = setup_logging()
-    llm_status = check_llm(pat_llm.PROVIDER, pat_llm.MODEL)
+    llm_status = check_llm(llm_provider(), llm_model())
     logger.info(
-        "API starting: checkpointer=%s; PAT LLM=%s/%s (%s); chat LLM=%s/%s; logs: level=%s file=%s format=%s",
-        chat_graph.CHECKPOINTER_KIND, pat_llm.PROVIDER, pat_llm.MODEL, llm_status["status"],
-        CHAT_LLM_PROVIDER, CHAT_LLM_MODEL, settings["level"], settings["file"], settings["format"],
+        "API starting: checkpointer=%s; LLM (chat + PAT)=%s/%s (%s); logs: level=%s file=%s format=%s",
+        chat_graph.CHECKPOINTER_KIND, llm_provider(), llm_model(), llm_status["status"],
+        settings["level"], settings["file"], settings["format"],
     )
     if llm_status["status"] == "unavailable":
         logger.warning("LLM-backed endpoints will return 503 until this is fixed: %s", llm_status["detail"])
@@ -133,21 +130,13 @@ def _mongodb_status() -> dict[str, Any]:
 #   GET /health
 # Returns 200 when every dependency is usable, otherwise 503 with the failing component:
 #   {"status": "unavailable",
-#    "components": {"llm": [{"usedBy": ["chat", "pat"], "provider": "ollama", "model": "llama3.2:latest",
+#    "components": {"llm": [{"usedBy": ["chat", "pat"], "provider": "ollama", "model": "qwen2.5:1.5b",
 #                            "status": "unavailable", "detail": "Ollama is not reachable at ..."}],
 #                   "mongodb": {"status": "ok", "detail": "MongoDB responded to ping."}}}
 @app.get("/health")
 def health() -> JSONResponse:
-    llms: dict[tuple[str, str], dict[str, Any]] = {}
-    for user, provider, model in (
-        ("chat", CHAT_LLM_PROVIDER, CHAT_LLM_MODEL),
-        ("pat", pat_llm.PROVIDER, pat_llm.MODEL),
-    ):
-        key = (provider, model)
-        if key not in llms:
-            llms[key] = {"usedBy": [], **check_llm(provider, model)}
-        llms[key]["usedBy"].append(user)
-    components = {"llm": list(llms.values()), "mongodb": _mongodb_status()}
+    llm = {"usedBy": ["chat", "pat"], **check_llm(llm_provider(), llm_model())}
+    components = {"llm": [llm], "mongodb": _mongodb_status()}
     healthy = all(item["status"] != "unavailable" for item in components["llm"]) and (
         components["mongodb"]["status"] != "unavailable"
     )

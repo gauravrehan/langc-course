@@ -19,7 +19,7 @@ from pat.advisor_graph import builder as advisor_builder  # noqa: E402
 from pat.monitor_graph import builder as monitor_builder  # noqa: E402
 from llm_service import LLMUnavailableError  # noqa: E402
 
-OK_LLM = {"provider": "ollama", "model": "llama3.2:latest", "status": "ok", "detail": "ok"}
+OK_LLM = {"provider": "ollama", "model": "qwen2.5:1.5b", "status": "ok", "detail": "ok"}
 DOWN_LLM = {**OK_LLM, "status": "unavailable", "detail": "Ollama is not reachable"}
 
 

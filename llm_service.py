@@ -12,8 +12,14 @@ import time
 from typing import Any, Callable
 
 import httpx
+from langchain.chat_models import init_chat_model
 
 logger = logging.getLogger(__name__)
+
+# The one LLM used by both the chat feature and the PAT graphs. Override with
+# --llm-provider / --llm-model on run.py (environment: LLM_PROVIDER / LLM_MODEL).
+DEFAULT_PROVIDER = "ollama"
+DEFAULT_MODEL = "qwen2.5:1.5b"
 
 MAX_RETRIES = 2
 # Seconds to wait for one LLM response before treating the LLM as unavailable.
@@ -47,6 +53,25 @@ def ollama_base_url() -> str:
     if host.count(":") == 1:  # scheme only, no port
         host += ":11434"
     return host.rstrip("/")
+
+
+def llm_provider() -> str:
+    return os.getenv("LLM_PROVIDER") or DEFAULT_PROVIDER
+
+
+def llm_model() -> str:
+    return os.getenv("LLM_MODEL") or DEFAULT_MODEL
+
+
+def create_chat_model() -> Any:
+    """The configured LLM, with a timeout so a hung call fails instead of blocking."""
+    provider = llm_provider()
+    return init_chat_model(llm_model(), model_provider=provider, temperature=0, **chat_model_kwargs(provider))
+
+
+def ensure_configured_llm_available() -> None:
+    """Fail fast (LLMUnavailableError) before starting work that needs the LLM."""
+    ensure_llm_available(llm_provider(), llm_model())
 
 
 def chat_model_kwargs(provider: str) -> dict[str, Any]:

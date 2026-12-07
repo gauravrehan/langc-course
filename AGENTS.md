@@ -76,7 +76,7 @@ Stack:
 - Python 3.13, managed by `uv`.
 - FastAPI and LangGraph 1.x / LangChain 1.x.
 - Pydantic v2.
-- Ollama `llama3.2` (3B) as the local LLM.
+- One LLM for both features, configured in `llm_service.py` (default: Ollama `qwen2.5:1.5b`, chosen for 8 GB Macs).
 - MongoDB (optional) for checkpoints and PAT data.
 
 ## Repository map
@@ -112,6 +112,7 @@ pat/
 tests/
   test_chat_workflow.py Chat graph tests
   test_pat_*.py         PAT tests (predict, advisor, monitor, api)
+  test_llm_service.py   LLM availability check, error classification, retries
   pat_fakes.py          Shared PAT fixtures and FakeLLM
 postman/
   langc-course.postman_collection.json  Postman collection for every endpoint (variables: baseUrl, patId, newPatId, sessionId)
@@ -155,8 +156,8 @@ There is no `.env` file. Settings are environment variables, set at startup by `
 | `MONGODB_URI` | hidden prompt, or the user's environment | unset → in-memory | `chat_graph.py` checkpointer; `pat/repository.py` |
 | `MONGODB_DATABASE` | `--mongodb-database` | `langgraph_chat` | Both |
 | `MONGODB_TIMEOUT_MS` | `--mongodb-timeout-ms` | `5000` | Both |
-| `PAT_LLM_PROVIDER` | `--llm-provider` | `ollama` | `pat/llm.py` (any `init_chat_model` provider) |
-| `PAT_LLM_MODEL` | `--llm-model` | `llama3.2:latest` | `pat/llm.py` |
+| `LLM_PROVIDER` | `--llm-provider` | `ollama` | `llm_service.create_chat_model()`, used by `chat_graph.py` and `pat/llm.py` (any `init_chat_model` provider) |
+| `LLM_MODEL` | `--llm-model` | `qwen2.5:1.5b` | Same; the default is `llm_service.DEFAULT_MODEL` |
 | `LOG_LEVEL` | `--log-level` | `INFO` | `logging_config.py` |
 | `LOG_FILE` | `--log-file` / `--no-log-file` | `logs/app.log` | `logging_config.py` (rotating, 5 MB x 5) |
 | `LOG_FORMAT` | `--log-format` | `text` | `logging_config.py` (`text` or `json`) |
@@ -167,7 +168,7 @@ To add a setting: add an option in `startup.add_arguments()`, map it in `configu
 
 Agents can't answer the hidden prompt. For live runs, use `--in-memory`, or let the user start the server themselves.
 
-The chat feature's model is hard-coded in `chat_graph.py`. The user plans to replace Ollama with a hosted model later, so don't spend effort tuning for Ollama.
+Chat and PAT always use the same configured model. Never hard-code a model name elsewhere; use `llm_service.create_chat_model()`, `llm_provider()` and `llm_model()`. The user plans to replace Ollama with a hosted model later, so don't spend effort tuning for Ollama.
 
 ## Chat feature architecture
 
@@ -362,7 +363,7 @@ HTTP (pat/api.py)
   1. Check `history_stats(generate_history())` against the calibration targets.
   2. Run the tests.
   3. Re-run `pat.seed` and restart the API: `PredictionModel` is built once at startup.
-- **Change the LLM provider:** set `PAT_LLM_PROVIDER` and `PAT_LLM_MODEL`. The PAT code uses only `with_structured_output(method="json_schema")` and `bind_tools`.
+- **Change the LLM:** pass `--llm-provider` and `--llm-model` (or set `LLM_PROVIDER` and `LLM_MODEL`); both features follow. To change the default, edit `DEFAULT_PROVIDER` and `DEFAULT_MODEL` in `llm_service.py`. The code uses only `with_structured_output(method="json_schema")` and `bind_tools`.
 
 ## Gotchas
 
@@ -370,12 +371,21 @@ HTTP (pat/api.py)
 - **Demo PATs go stale:** they are generated relative to the current time. Run `pat.seed --in-flight-only` before a demo.
 - **`pat_config.json` is re-read on every call,** so edits apply without a restart. Only the prediction model is cached.
 - **Windows time zones:** `zoneinfo` needs the `tzdata` package. It is a Windows-only dependency in `pyproject.toml`; keep it.
-- **Local model limits:** `llama3.2` takes about 5–8 seconds per call. An advisor run takes about 35 seconds and an agent tick about 20–30 seconds. The model sometimes chooses weak actions or misreads facts; the guards and policy exist for that, so don't remove them to make output "nicer".
+- **Local model limits:** `qwen2.5:1.5b` takes about 1–6 seconds per call. An advisor run takes about 16 seconds and an agent tick about 15–20 seconds. The model sometimes chooses weak actions or misreads facts; the guards and policy exist for that, so don't remove them to make output "nicer".
 - **Ollama context:** Ollama's default context is about 4k tokens, so keep prompts compact. Facts are JSON with short keys.
 - **Interrupted threads:** `pending_interrupt()` inspects the thread. `/tick` refuses to start while an escalation question is open.
-- **502s with the local model:** with `llama3.2`, the critical demo PAT's tick often fails with 502, because the model writes "25 hours left" (it means 25 hours *pending*; 3.5 hours are left). That's the no-fallback rule working. Don't loosen the time-left check to make it pass.
+- **Small-model failures are expected:**
+  - With `qwen2.5:1.5b`, some ticks return 502 for invented numbers, and chat tool selection often answers "unsupported" (`toolName=None`).
+  - (`llama3.2` used to fail the critical demo PAT by writing "25 hours left" for 25 hours *pending*.)
+  - That's the no-fallback rule working. Don't loosen the checks to make a small model pass.
 
 ## Status
 
 - **Done (2026-11):** M1–M5 of the plan: models, storage, synthetic data, prediction, advisor, agent, stored notifications, demo scenarios, tests and docs.
+- **Done (2026-12):**
+  - Startup without `.env` (hidden prompt for the connection string).
+  - No fallbacks (503/502, `/health`).
+  - Central logging with request ids.
+  - Postman collection.
+  - One configurable LLM for chat and PAT, default `qwen2.5:1.5b`.
 - **Not started:** M6 (free-text reply interpretation, learning loop using `pat_lessons`, backtest script) and Teams delivery (`TeamsNotifier` implementing `Notifier`).

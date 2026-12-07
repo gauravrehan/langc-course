@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "langc-course API (PAT AI Intelligence + Chat)",
-    "description": "Requests for the langc-course API.\n\nSetup: start the API (`uv run python run.py --reload`) and Ollama (`ollama serve`). `baseUrl` defaults to http://127.0.0.1:8000.\n\nVariables are set automatically:\n- `patId`: first in-flight PAT (soonest event, normally the critical demo PAT), set by 'List in-flight PATs'.\n- `newPatId`: set by 'Submit a new PAT'.\n- `sessionId`: set by 'Start chat session'.\n- `eventIn6h`, `eventIn30h`, `eventIn10d`, `asOfPlus2h`, `asOfPlus10h`: times relative to now, refreshed before every request.\n\nLLM-backed calls (advise, tick, resume, monitor run, chat) take 20-40 seconds each with the local model; monitor run takes several minutes for 20 PATs.\n\nExpected 409/404 responses: Resume requests return 409 when the last tick didn't ask for an escalation (the agent decides); a tick returns 409 while an escalation question is open; 'Cancel action' returns 404 once a chat session has finished.\n\nNo fallbacks: LLM-backed requests return 503 (error 'llm_unavailable') within milliseconds if Ollama is down or the model is missing - check 'Health check' and start Ollama. They return 502 (error 'llm_invalid_output', with the failing 'step' and 'problems') if the model's answer fails its checks after 2 retries; just send the request again. With llama3.2 the critical demo PAT's tick often returns 502.",
+    "description": "Requests for the langc-course API.\n\nSetup: start the API (`uv run python run.py --reload`) and Ollama (`ollama serve`). `baseUrl` defaults to http://127.0.0.1:8000.\n\nVariables are set automatically:\n- `patId`: first in-flight PAT (soonest event, normally the critical demo PAT), set by 'List in-flight PATs'.\n- `newPatId`: set by 'Submit a new PAT'.\n- `sessionId`: set by 'Start chat session'.\n- `eventIn6h`, `eventIn30h`, `eventIn10d`, `asOfPlus2h`, `asOfPlus10h`: times relative to now, refreshed before every request.\n\nLLM-backed calls (advise, tick, resume, monitor run, chat) take 20-40 seconds each with the local model; monitor run takes several minutes for 20 PATs.\n\nExpected 409/404 responses: Resume requests return 409 when the last tick didn't ask for an escalation (the agent decides); a tick returns 409 while an escalation question is open; 'Cancel action' returns 404 once a chat session has finished.\n\nNo fallbacks: LLM-backed requests return 503 (error 'llm_unavailable') within milliseconds if Ollama is down or the model is missing - check 'Health check' and start Ollama. They return 502 (error 'llm_invalid_output', with the failing 'step' and 'problems') if the model's answer fails its checks after 2 retries; just send the request again. Small local models return 502 more often.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -121,7 +121,7 @@
                 "advise"
               ]
             },
-            "description": "Submission Advisor: outlook, similar PATs, risk drivers, recommended actions and an AI summary. Takes about 30-40 seconds with the local llama3.2 model. eventTime is filled in automatically relative to now. Returns 503 at once if Ollama is down, or 502 if the model's answer keeps failing its checks.",
+            "description": "Submission Advisor: outlook, similar PATs, risk drivers, recommended actions and an AI summary. Takes about 15-40 seconds with a local model. eventTime is filled in automatically relative to now. Returns 503 at once if Ollama is down, or 502 if the model's answer keeps failing its checks.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"title\": \"Sovereign debt outlook - TV interview\",\n  \"description\": \"Speaking at a television interview about emerging market debt. Will reference Contoso Bank and Northwind Energy. Discussion includes the outlook for Brazil and Argentina.\",\n  \"eventType\": \"media\",\n  \"region\": \"AMER\",\n  \"city\": \"New York\",\n  \"eventTime\": \"{{eventIn30h}}\"\n}",
@@ -153,7 +153,7 @@
                 "advise"
               ]
             },
-            "description": "Submission Advisor: outlook, similar PATs, risk drivers, recommended actions and an AI summary. Takes about 30-40 seconds with the local llama3.2 model. eventTime is filled in automatically relative to now. Returns 503 at once if Ollama is down, or 502 if the model's answer keeps failing its checks. Expect short lead time to be the top risk.",
+            "description": "Submission Advisor: outlook, similar PATs, risk drivers, recommended actions and an AI summary. Takes about 15-40 seconds with a local model. eventTime is filled in automatically relative to now. Returns 503 at once if Ollama is down, or 502 if the model's answer keeps failing its checks. Expect short lead time to be the top risk.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"title\": \"Bank capital rules - client webinar\",\n  \"description\": \"Speaking at a client webinar about bank capital rules. Will reference Contoso Bank, Woodgrove Financial and Fabrikam Semiconductors.\",\n  \"eventType\": \"client\",\n  \"region\": \"EMEA\",\n  \"city\": \"London\",\n  \"eventTime\": \"{{eventIn6h}}\"\n}",
@@ -185,7 +185,7 @@
                 "advise"
               ]
             },
-            "description": "Submission Advisor: outlook, similar PATs, risk drivers, recommended actions and an AI summary. Takes about 30-40 seconds with the local llama3.2 model. eventTime is filled in automatically relative to now. Returns 503 at once if Ollama is down, or 502 if the model's answer keeps failing its checks. Expect a high probability of approval.",
+            "description": "Submission Advisor: outlook, similar PATs, risk drivers, recommended actions and an AI summary. Takes about 15-40 seconds with a local model. eventTime is filled in automatically relative to now. Returns 503 at once if Ollama is down, or 502 if the model's answer keeps failing its checks. Expect a high probability of approval.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"title\": \"Interest rate outlook - investor summit\",\n  \"description\": \"Speaking at an investor summit about the interest rate outlook.\",\n  \"eventType\": \"conference\",\n  \"region\": \"APAC\",\n  \"city\": \"Singapore\",\n  \"eventTime\": \"{{eventIn10d}}\"\n}",
@@ -217,7 +217,7 @@
                 "advise"
               ]
             },
-            "description": "Submission Advisor: outlook, similar PATs, risk drivers, recommended actions and an AI summary. Takes about 30-40 seconds with the local llama3.2 model. eventTime is filled in automatically relative to now. Returns 503 at once if Ollama is down, or 502 if the model's answer keeps failing its checks. Shows every optional field: speakerRole (analyst|strategist|economist), submitter, securities, sovereignEntities, crossRegion. Optional asOf simulates a different 'now'.",
+            "description": "Submission Advisor: outlook, similar PATs, risk drivers, recommended actions and an AI summary. Takes about 15-40 seconds with a local model. eventTime is filled in automatically relative to now. Returns 503 at once if Ollama is down, or 502 if the model's answer keeps failing its checks. Shows every optional field: speakerRole (analyst|strategist|economist), submitter, securities, sovereignEntities, crossRegion. Optional asOf simulates a different 'now'.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"title\": \"Energy transition - podcast recording\",\n  \"description\": \"Speaking at a podcast recording about the energy transition. Will reference Northwind Energy and Lucerne Utilities.\",\n  \"eventType\": \"media\",\n  \"region\": \"EMEA\",\n  \"city\": \"Frankfurt\",\n  \"eventTime\": \"{{eventIn30h}}\",\n  \"speakerRole\": \"strategist\",\n  \"submitter\": \"analyst07\",\n  \"securities\": [\n    \"Northwind Energy\"\n  ],\n  \"sovereignEntities\": [\n    \"Germany\"\n  ],\n  \"crossRegion\": true\n}",
@@ -462,7 +462,7 @@
                 "tick"
               ]
             },
-            "description": "One agent pass: tools, health, intervention, policy, message. If the response status is 'awaiting_confirmation', answer with a Resume request. Returns 409 while an escalation is waiting for an answer, 503 if Ollama is down, 502 if the model's answer keeps failing its checks (common with llama3.2 on the critical demo PAT; nothing is recorded, retry freely). Takes 20-30 s.",
+            "description": "One agent pass: tools, health, intervention, policy, message. If the response status is 'awaiting_confirmation', answer with a Resume request. Returns 409 while an escalation is waiting for an answer, 503 if Ollama is down, 502 if the model's answer keeps failing its checks (more common with small local models; nothing is recorded, retry freely). Takes 20-30 s.",
             "body": {
               "mode": "raw",
               "raw": "{}",

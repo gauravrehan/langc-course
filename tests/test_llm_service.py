@@ -32,13 +32,15 @@ class CheckLlmTests(TestCase):
         self.addCleanup(llm_service.clear_check_cache)
 
     def test_ok_when_model_installed(self):
-        with patch.object(llm_service.httpx, "get", lambda *_, **__: _tags("llama3.2:latest")):
-            self.assertEqual(check_llm("ollama", "llama3.2:latest")["status"], "ok")
-            self.assertEqual(check_llm("ollama", "llama3.2")["status"], "ok")
+        with patch.object(llm_service.httpx, "get", lambda *_, **__: _tags("qwen2.5:1.5b")):
+            self.assertEqual(check_llm("ollama", "qwen2.5:1.5b")["status"], "ok")
+        # An untagged model name matches the ":latest" tag.
+        with patch.object(llm_service.httpx, "get", lambda *_, **__: _tags("phi3:latest")):
+            self.assertEqual(check_llm("ollama", "phi3")["status"], "ok")
 
     def test_unavailable_when_model_missing(self):
         with patch.object(llm_service.httpx, "get", lambda *_, **__: _tags("mistral:latest")):
-            status = check_llm("ollama", "llama3.2:latest")
+            status = check_llm("ollama", "qwen2.5:1.5b")
         self.assertEqual(status["status"], "unavailable")
         self.assertIn("ollama pull", status["detail"])
 
@@ -47,9 +49,9 @@ class CheckLlmTests(TestCase):
             raise httpx.ConnectError("Connection refused")
 
         with patch.object(llm_service.httpx, "get", refuse):
-            self.assertEqual(check_llm("ollama", "llama3.2:latest")["status"], "unavailable")
+            self.assertEqual(check_llm("ollama", "qwen2.5:1.5b")["status"], "unavailable")
             with self.assertRaises(LLMUnavailableError):
-                ensure_llm_available("ollama", "llama3.2:latest")
+                ensure_llm_available("ollama", "qwen2.5:1.5b")
 
     def test_other_providers_are_not_checked(self):
         self.assertEqual(check_llm("anthropic", "some-model")["status"], "not_checked")

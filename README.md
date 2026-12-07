@@ -106,7 +106,7 @@ The first three in-flight PATs are fixed demo scenarios:
 | Tool | Why | Mac | Windows |
 |---|---|---|---|
 | **uv** | Installs Python 3.13 and the dependencies, and runs everything | `curl -LsSf https://astral.sh/uv/install.sh \| sh` (or `brew install uv`) | `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 \| iex"` |
-| **Ollama** | Runs the local LLM (`llama3.2`) | Download from [ollama.com](https://ollama.com/download) or `brew install ollama` | Download the installer from [ollama.com](https://ollama.com/download) |
+| **Ollama** | Runs the local LLM (default `qwen2.5:1.5b`) | Download from [ollama.com](https://ollama.com/download) or `brew install ollama` | Download the installer from [ollama.com](https://ollama.com/download) |
 | **MongoDB** (optional) | Keeps PAT data and conversation checkpoints across restarts | MongoDB Atlas or a local MongoDB | MongoDB Atlas or a local MongoDB |
 | **git** | Get the code | Included with Xcode Command Line Tools | [git-scm.com](https://git-scm.com/download/win) |
 
@@ -123,7 +123,7 @@ git clone https://github.com/gauravrehan/langc-course.git
 cd langc-course
 git checkout feature/prototype      # the PAT prototype lives on this branch until it is merged
 uv sync                             # creates .venv and installs dependencies
-ollama pull llama3.2                # one-time model download (about 2 GB)
+ollama pull qwen2.5:1.5b            # one-time model download (about 1 GB)
 ```
 
 ### Windows (PowerShell)
@@ -133,7 +133,7 @@ git clone https://github.com/gauravrehan/langc-course.git
 cd langc-course
 git checkout feature/prototype
 uv sync
-ollama pull llama3.2
+ollama pull qwen2.5:1.5b
 ```
 
 No configuration file is needed. Settings are given at startup (see [Configuration](#configuration)).
@@ -154,8 +154,8 @@ Everything else is a command-line option of `run.py`:
 | `--in-memory` | | off | Skip MongoDB without being asked |
 | `--mongodb-database` | `MONGODB_DATABASE` | `langgraph_chat` | Database name |
 | `--mongodb-timeout-ms` | `MONGODB_TIMEOUT_MS` | `5000` | MongoDB connection timeout |
-| `--llm-provider` | `PAT_LLM_PROVIDER` | `ollama` | Any provider supported by LangChain's `init_chat_model` |
-| `--llm-model` | `PAT_LLM_MODEL` | `llama3.2:latest` | Model name for that provider |
+| `--llm-provider` | `LLM_PROVIDER` | `ollama` | LLM provider for **both** chat and PAT. Any provider supported by LangChain's `init_chat_model` |
+| `--llm-model` | `LLM_MODEL` | `qwen2.5:1.5b` | Model for **both** chat and PAT. For Ollama, `ollama pull` it first |
 | `--host`, `--port`, `--reload` | | `127.0.0.1`, `8000`, off | Server address; restart on code changes |
 | `--log-level` | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. `DEBUG` adds full LLM prompts and answers |
 | `--log-file`, `--no-log-file` | `LOG_FILE` | `logs/app.log` | Log file (rotates at 5 MB, keeps 5 files); `--no-log-file` logs to the console only |
@@ -163,7 +163,7 @@ Everything else is a command-line option of `run.py`:
 | | `LLM_TIMEOUT_S` | `120` | Seconds to wait for one LLM answer before failing with 503 |
 | | `OLLAMA_HOST` | `http://localhost:11434` | Where Ollama runs |
 
-The chat feature always uses `llama3.2` on Ollama; it is set in `chat_graph.py`.
+Chat and PAT always use the same model. The default is defined once, in `llm_service.py` (`DEFAULT_PROVIDER`, `DEFAULT_MODEL`). For example, to use a larger local model: `ollama pull qwen2.5:3b`, then `uv run python run.py --llm-model qwen2.5:3b`.
 
 Don't put the connection string in a command, such as `MONGODB_URI=... uv run ...`: the command line is saved in your shell history.
 
@@ -193,6 +193,7 @@ In-flight PATs are generated relative to the current time, so after a day or two
 ```bash
 uv run python run.py --reload              # asks for the MongoDB connection string (hidden)
 uv run python run.py --reload --in-memory  # no MongoDB, no question
+uv run python run.py --reload --llm-model qwen2.5:3b   # another model, for chat and PAT
 ```
 
 `uv run uvicorn chat:app --reload` also still works; it uses in-memory storage unless `MONGODB_URI` is set in the environment.
@@ -207,7 +208,7 @@ The API is at <http://localhost:8000>. Open **<http://localhost:8000/docs>** for
 {
   "status": "unavailable",
   "components": {
-    "llm": [{"usedBy": ["chat", "pat"], "provider": "ollama", "model": "llama3.2:latest",
+    "llm": [{"usedBy": ["chat", "pat"], "provider": "ollama", "model": "qwen2.5:1.5b",
              "status": "unavailable", "detail": "Ollama is not reachable at http://localhost:11434 ... Start it with `ollama serve`."}],
     "mongodb": {"status": "ok", "detail": "MongoDB responded to ping."}
   }
@@ -220,7 +221,7 @@ LLM-backed endpoints are `POST /pat/advise`, `/pat/{id}/tick`, `/pat/{id}/resume
 
 | Status | `error` | When | What to do |
 |---|---|---|---|
-| **503** | `llm_unavailable` | Ollama is down or unreachable, the model isn't installed, or a call timed out (`LLM_TIMEOUT_S`, default 120 s). Checked before any work starts, so it returns in milliseconds and nothing is changed | Start Ollama (`ollama serve`) or `ollama pull llama3.2`; see `/health` |
+| **503** | `llm_unavailable` | Ollama is down or unreachable, the model isn't installed, or a call timed out (`LLM_TIMEOUT_S`, default 120 s). Checked before any work starts, so it returns in milliseconds and nothing is changed | Start Ollama (`ollama serve`) or `ollama pull` the configured model (default `qwen2.5:1.5b`); see `/health` |
 | **502** | `llm_invalid_output` | The LLM answered, but its answer failed the checks three times (first try + 2 retries). The response names the `step` and lists the `problems` | Try again. If it keeps failing, a stronger model will help (see [Status and limitations](#status-and-limitations)) |
 
 On a 502 or 503, nothing is sent or recorded for that PAT. The next tick starts cleanly.
@@ -387,7 +388,7 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:8000/chat/$($start.session
 The tests run offline. They need neither Ollama nor MongoDB: a fake LLM gives scripted answers, and storage is in memory. The commands are the same on Mac and Windows.
 
 ```bash
-uv run python -m unittest discover -s tests                     # everything (59 tests, about 10 seconds)
+uv run python -m unittest discover -s tests                     # everything (81 tests, about 12 seconds)
 uv run python -m unittest tests.test_pat_monitor                # one file
 uv run python -m unittest tests.test_pat_monitor.MonitorGraphTests.test_confirmed_escalation_sends_notification_to_backup   # one test
 ```
@@ -411,9 +412,9 @@ To test against the **real** LLM, follow [Running the API](#running-the-api) and
 | `/pat` returns 503 "No PAT history found" | MongoDB is configured but empty | `uv run python -m pat.seed` |
 | Log says "MONGODB_URI is not configured" | You pressed Enter at the prompt, used `--in-memory`, or started with plain `uvicorn` | Start with `uv run python run.py` and paste the connection string. The app still runs, using memory |
 | No connection-string prompt appears | Not an interactive terminal, or `MONGODB_URI` is already set | Run it in a normal terminal window; check `echo $MONGODB_URI` (Mac) or `$env:MONGODB_URI` (Windows) |
-| 503 `llm_unavailable`, or `/health` says the LLM is unavailable | Ollama isn't running, or the model isn't downloaded | `ollama serve` and `ollama pull llama3.2`; no API restart needed |
+| 503 `llm_unavailable`, or `/health` says the LLM is unavailable | Ollama isn't running, or the model isn't downloaded | `ollama serve`, and `ollama pull` the configured model (default `qwen2.5:1.5b`); no API restart needed |
 | Need to know what happened in a request | | Take the `requestId` from the error body (or the `X-Request-ID` header) and search `logs/app.log` for it. Add `--log-level DEBUG` to see the LLM prompts and answers |
-| 502 `llm_invalid_output` | The model's answer kept failing a check (the response lists the problems) | Retry. With `llama3.2` this happens most often on the critical demo PAT, where it confuses "hours pending" with "hours left" |
+| 502 `llm_invalid_output` | The model's answer kept failing a check (the response lists the problems) | Retry. Small local models fail checks more often; a larger model (`--llm-model qwen2.5:3b`) or a hosted one reduces this |
 | `/pat` lists no PATs, or ticks say "terminated" | Demo PATs are stale | `uv run python -m pat.seed --in-flight-only` |
 | `/pat/{id}/tick` returns 409 | An escalation is waiting for an answer | Answer it with `/pat/{id}/resume` |
 | MongoDB timeout on startup | Network or IP allow-list (Atlas) | Check the Atlas network access list, or unset `MONGODB_URI` to run in memory |
@@ -423,10 +424,15 @@ To test against the **real** LLM, follow [Running the API](#running-the-api) and
 
 ## Status and limitations
 
-- **Built:** milestones M1 to M5 of the plan: synthetic data, prediction engine, Submission Advisor, Approval Intelligence Agent, stored notifications and demo scenarios.
+- **Built:**
+  - Milestones M1 to M5 of the plan: synthetic data, prediction engine, Submission Advisor, Approval Intelligence Agent, stored notifications and demo scenarios.
+  - Hardening: no fallbacks (503/502 with `/health`), central logging with request ids, startup without a `.env` file, and one configurable LLM for chat and PAT.
 - **Not built yet:**
   - M6: interpreting free-text replies from approvers, learning from closed PATs, a backtest report.
   - Teams delivery: notifications are logged and stored only.
-- **Local model quality:** `llama3.2` (3B) sometimes picks weak actions or writes misleading sentences. The checks catch wrong numbers and unsafe actions, and because there are no fallbacks, a repeatedly wrong answer becomes a 502 instead of a template. In testing, the critical demo PAT's tick often failed this way, while other PATs succeeded. Setting `--llm-provider` and `--llm-model` to a stronger model should fix most of these.
+- **Local model quality:** the default `qwen2.5:1.5b` was chosen to fit 8 GB Macs (about 1 GB). In testing (December 2026):
+  - **PAT:** it was about twice as fast as `llama3.2` (advisor 16 s, ticks 15–20 s) and handled the critical demo PAT correctly. One tick in four still returned 502 for an invented number.
+  - **Chat:** it often fails to recognise the requested action. It recognised 1 of 4 clear requests and answered "unsupported" for the rest.
+  - **Fix:** a larger model (`--llm-model qwen2.5:3b`) or a hosted one (`--llm-provider`, `--llm-model`) should fix most of these. Because there are no fallbacks, a wrong answer becomes a 502 or an "unsupported" response, never a made-up result.
 - **Synthetic data only:** terminations are about 2.5% (the proposal's real figure is about 1%), so the model has enough failure cases to learn from.
 - **Branch:** the prototype is on `feature/prototype` and will be merged into `main` once it's stable.

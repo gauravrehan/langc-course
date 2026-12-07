@@ -6,7 +6,6 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from langchain.chat_models import init_chat_model
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from langgraph.checkpoint.memory import InMemorySaver
@@ -15,22 +14,15 @@ from pymongo import MongoClient
 from pydantic import BaseModel, Field, create_model
 from typing_extensions import TypedDict
 
-from llm_service import call_with_retries, chat_model_kwargs, ensure_llm_available
+from llm_service import call_with_retries, create_chat_model, ensure_configured_llm_available
 
-CHAT_LLM_PROVIDER = "ollama"
-CHAT_LLM_MODEL = "llama3.2:latest"
-
-llm = init_chat_model(
-    CHAT_LLM_MODEL,
-    model_provider=CHAT_LLM_PROVIDER,
-    temperature=0,
-    **chat_model_kwargs(CHAT_LLM_PROVIDER),
-)
+# The configured LLM (shared setting with the PAT graphs; see llm_service).
+llm = create_chat_model()
 
 
 def ensure_chat_llm_available() -> None:
     """Fail fast (LLMUnavailableError) before starting a chat turn."""
-    ensure_llm_available(CHAT_LLM_PROVIDER, CHAT_LLM_MODEL)
+    ensure_configured_llm_available()
 
 
 def _structured_answer_problems(result: Any) -> list[str]:
