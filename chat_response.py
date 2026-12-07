@@ -18,7 +18,6 @@ class ChatResponse(BaseModel):
         "cancelled",
         "ready_to_execute",
         "unsupported",
-        "tool_unavailable",
     ] = "unsupported"
     pendingAction: str | None = None
     pendingParameters: dict[str, Any] | None = None

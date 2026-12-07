@@ -3,51 +3,70 @@
 Every LLM call goes through this module, so tests can patch `pat.llm.llm`
 with a fake. The model is configurable through PAT_LLM_PROVIDER and
 PAT_LLM_MODEL, so moving to another provider is a configuration change.
+
+There are no fallbacks: an unreachable LLM raises LLMUnavailableError, and an
+answer that keeps failing its checks raises LLMOutputError (see llm_service).
 """
 
 import json
 import logging
 import os
-from typing import Any, TypeVar
+from typing import Any, Callable, TypeVar
 
 from langchain.chat_models import init_chat_model
 from pydantic import BaseModel
 
-logger = logging.getLogger("pat")
-if not logger.handlers:
-    _handler = logging.StreamHandler()
-    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
-    logger.addHandler(_handler)
-logger.setLevel(logging.INFO)
-logger.propagate = False
+from llm_service import call_with_retries, chat_model_kwargs, check_llm, ensure_llm_available
 
-llm = init_chat_model(
-    os.getenv("PAT_LLM_MODEL", "llama3.2:latest"),
-    model_provider=os.getenv("PAT_LLM_PROVIDER", "ollama"),
-    temperature=0,
-)
+logger = logging.getLogger(__name__)
+
+PROVIDER = os.getenv("PAT_LLM_PROVIDER", "ollama")
+MODEL = os.getenv("PAT_LLM_MODEL", "llama3.2:latest")
+
+llm = init_chat_model(MODEL, model_provider=PROVIDER, temperature=0, **chat_model_kwargs(PROVIDER))
 
 Schema = TypeVar("Schema", bound=BaseModel)
 
 
-def invoke_structured(schema: type[Schema], messages: list[tuple[str, str]], phase: str) -> Schema | None:
-    """Structured LLM call. Returns None if the call or parsing fails, so callers can fall back."""
-    logger.info("LLM request [%s]: %s", phase, json.dumps(messages, default=str)[:4000])
-    try:
-        result = llm.with_structured_output(schema, method="json_schema").invoke(messages)
-    except Exception as error:  # noqa: BLE001 - any model failure means "fall back"
-        logger.warning("LLM call failed [%s]: %s", phase, error)
-        return None
+def ensure_available() -> None:
+    """Fail fast (LLMUnavailableError) before starting work that needs the LLM."""
+    ensure_llm_available(PROVIDER, MODEL)
+
+
+def status() -> dict[str, Any]:
+    return check_llm(PROVIDER, MODEL)
+
+
+def invoke_structured(
+    schema: type[Schema],
+    messages: list[tuple[str, str]],
+    phase: str,
+    validate: Callable[[Schema], list[str]] | None = None,
+) -> Schema:
+    """Structured LLM call with checks and retries. Never returns a fallback value.
+
+    `validate` returns the problems with an answer (empty list when acceptable).
+    Raises LLMUnavailableError or LLMOutputError.
+    """
+    logger.debug("LLM request [%s]: %s", phase, json.dumps(messages, default=str)[:4000])
+
+    def invoke(current: list[Any]) -> Any:
+        return llm.with_structured_output(schema, method="json_schema").invoke(current)
+
+    def check(result: Any) -> list[str]:
+        if isinstance(result, dict):
+            try:
+                result = schema.model_validate(result)
+            except Exception as error:  # noqa: BLE001
+                return [f"the answer did not match the required format: {error}"]
+        if not isinstance(result, schema):
+            return ["no answer in the required format"]
+        return validate(result) if validate else []
+
+    result = call_with_retries(invoke, messages, phase, check)
     if isinstance(result, dict):
-        try:
-            result = schema.model_validate(result)
-        except Exception as error:  # noqa: BLE001
-            logger.warning("LLM output invalid [%s]: %s", phase, error)
-            return None
-    if not isinstance(result, schema):
-        logger.warning("LLM output missing [%s]", phase)
-        return None
-    logger.info("LLM response [%s]: %s", phase, result.model_dump_json())
+        result = schema.model_validate(result)
+    logger.debug("LLM response [%s]: %s", phase, result.model_dump_json())
     return result
 
 

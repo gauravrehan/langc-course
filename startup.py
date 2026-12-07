@@ -20,6 +20,14 @@ def add_mongodb_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--mongodb-timeout-ms", type=int, help="MongoDB connection timeout (default: 5000).")
 
 
+def add_logging_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR"], type=str.upper,
+                        help="Log detail (default: INFO). DEBUG adds full LLM prompts and answers.")
+    parser.add_argument("--log-file", help="Log file path (default: logs/app.log).")
+    parser.add_argument("--no-log-file", action="store_true", help="Log to the console only.")
+    parser.add_argument("--log-format", choices=["text", "json"], help="Log line format (default: text).")
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """All startup options for the API server."""
     parser.add_argument(
@@ -30,6 +38,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add_mongodb_arguments(parser)
     parser.add_argument("--llm-provider", help="LLM provider for the PAT graphs (default: ollama).")
     parser.add_argument("--llm-model", help="LLM model for the PAT graphs (default: llama3.2:latest).")
+    add_logging_arguments(parser)
 
 
 def configure(args: argparse.Namespace, ask: bool = True) -> str:
@@ -44,6 +53,9 @@ def configure(args: argparse.Namespace, ask: bool = True) -> str:
         "MONGODB_TIMEOUT_MS": getattr(args, "mongodb_timeout_ms", None),
         "PAT_LLM_PROVIDER": getattr(args, "llm_provider", None),
         "PAT_LLM_MODEL": getattr(args, "llm_model", None),
+        "LOG_LEVEL": getattr(args, "log_level", None),
+        "LOG_FILE": "" if getattr(args, "no_log_file", False) else getattr(args, "log_file", None),
+        "LOG_FORMAT": getattr(args, "log_format", None),
     }
     for name, value in options.items():
         if value is not None:

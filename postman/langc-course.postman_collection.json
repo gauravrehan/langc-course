@@ -1,0 +1,1008 @@
+{
+  "info": {
+    "name": "langc-course API (PAT AI Intelligence + Chat)",
+    "description": "Requests for the langc-course API.\n\nSetup: start the API (`uv run python run.py --reload`) and Ollama (`ollama serve`). `baseUrl` defaults to http://127.0.0.1:8000.\n\nVariables are set automatically:\n- `patId`: first in-flight PAT (soonest event, normally the critical demo PAT), set by 'List in-flight PATs'.\n- `newPatId`: set by 'Submit a new PAT'.\n- `sessionId`: set by 'Start chat session'.\n- `eventIn6h`, `eventIn30h`, `eventIn10d`, `asOfPlus2h`, `asOfPlus10h`: times relative to now, refreshed before every request.\n\nLLM-backed calls (advise, tick, resume, monitor run, chat) take 20-40 seconds each with the local model; monitor run takes several minutes for 20 PATs.\n\nExpected 409/404 responses: Resume requests return 409 when the last tick didn't ask for an escalation (the agent decides); a tick returns 409 while an escalation question is open; 'Cancel action' returns 404 once a chat session has finished.\n\nNo fallbacks: LLM-backed requests return 503 (error 'llm_unavailable') within milliseconds if Ollama is down or the model is missing - check 'Health check' and start Ollama. They return 502 (error 'llm_invalid_output', with the failing 'step' and 'problems') if the model's answer fails its checks after 2 retries; just send the request again. With llama3.2 the critical demo PAT's tick often returns 502.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:8000"
+    },
+    {
+      "key": "patId",
+      "value": ""
+    },
+    {
+      "key": "newPatId",
+      "value": ""
+    },
+    {
+      "key": "sessionId",
+      "value": ""
+    },
+    {
+      "key": "eventIn6h",
+      "value": ""
+    },
+    {
+      "key": "eventIn30h",
+      "value": ""
+    },
+    {
+      "key": "eventIn10d",
+      "value": ""
+    },
+    {
+      "key": "asOfPlus2h",
+      "value": ""
+    },
+    {
+      "key": "asOfPlus10h",
+      "value": ""
+    }
+  ],
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "const hours = (h) => new Date(Date.now() + h * 3600 * 1000).toISOString();",
+          "pm.collectionVariables.set('eventIn6h', hours(6));",
+          "pm.collectionVariables.set('eventIn30h', hours(30));",
+          "pm.collectionVariables.set('eventIn10d', hours(240));",
+          "pm.collectionVariables.set('asOfPlus2h', hours(2));",
+          "pm.collectionVariables.set('asOfPlus10h', hours(10));"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "0. Health",
+      "description": "Check the API and its dependencies. Run 'Health check' first: it tells you if Ollama is down.",
+      "item": [
+        {
+          "name": "Health check (LLM + MongoDB)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "health"
+              ]
+            },
+            "description": "200 with status 'ok' when the LLM (Ollama + model) and MongoDB are usable; 503 with status 'unavailable' and the failing component otherwise. MongoDB shows 'not_configured' when running in memory, which is fine."
+          }
+        },
+        {
+          "name": "Hello",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": []
+            },
+            "description": "Returns {\"message\": \"Hello, World!\"}."
+          }
+        }
+      ]
+    },
+    {
+      "name": "1. Submission Advisor",
+      "description": "Predict and explain a PAT's approval outlook before submitting it.",
+      "item": [
+        {
+          "name": "Advise - media event in 30h with sovereigns (risky)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/advise",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "advise"
+              ]
+            },
+            "description": "Submission Advisor: outlook, similar PATs, risk drivers, recommended actions and an AI summary. Takes about 30-40 seconds with the local llama3.2 model. eventTime is filled in automatically relative to now. Returns 503 at once if Ollama is down, or 502 if the model's answer keeps failing its checks.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Sovereign debt outlook - TV interview\",\n  \"description\": \"Speaking at a television interview about emerging market debt. Will reference Contoso Bank and Northwind Energy. Discussion includes the outlook for Brazil and Argentina.\",\n  \"eventType\": \"media\",\n  \"region\": \"AMER\",\n  \"city\": \"New York\",\n  \"eventTime\": \"{{eventIn30h}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Advise - late submission, event in 6h",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/advise",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "advise"
+              ]
+            },
+            "description": "Submission Advisor: outlook, similar PATs, risk drivers, recommended actions and an AI summary. Takes about 30-40 seconds with the local llama3.2 model. eventTime is filled in automatically relative to now. Returns 503 at once if Ollama is down, or 502 if the model's answer keeps failing its checks. Expect short lead time to be the top risk.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Bank capital rules - client webinar\",\n  \"description\": \"Speaking at a client webinar about bank capital rules. Will reference Contoso Bank, Woodgrove Financial and Fabrikam Semiconductors.\",\n  \"eventType\": \"client\",\n  \"region\": \"EMEA\",\n  \"city\": \"London\",\n  \"eventTime\": \"{{eventIn6h}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Advise - conference in 10 days (low risk)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/advise",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "advise"
+              ]
+            },
+            "description": "Submission Advisor: outlook, similar PATs, risk drivers, recommended actions and an AI summary. Takes about 30-40 seconds with the local llama3.2 model. eventTime is filled in automatically relative to now. Returns 503 at once if Ollama is down, or 502 if the model's answer keeps failing its checks. Expect a high probability of approval.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Interest rate outlook - investor summit\",\n  \"description\": \"Speaking at an investor summit about the interest rate outlook.\",\n  \"eventType\": \"conference\",\n  \"region\": \"APAC\",\n  \"city\": \"Singapore\",\n  \"eventTime\": \"{{eventIn10d}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Advise - all optional fields",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/advise",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "advise"
+              ]
+            },
+            "description": "Submission Advisor: outlook, similar PATs, risk drivers, recommended actions and an AI summary. Takes about 30-40 seconds with the local llama3.2 model. eventTime is filled in automatically relative to now. Returns 503 at once if Ollama is down, or 502 if the model's answer keeps failing its checks. Shows every optional field: speakerRole (analyst|strategist|economist), submitter, securities, sovereignEntities, crossRegion. Optional asOf simulates a different 'now'.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Energy transition - podcast recording\",\n  \"description\": \"Speaking at a podcast recording about the energy transition. Will reference Northwind Energy and Lucerne Utilities.\",\n  \"eventType\": \"media\",\n  \"region\": \"EMEA\",\n  \"city\": \"Frankfurt\",\n  \"eventTime\": \"{{eventIn30h}}\",\n  \"speakerRole\": \"strategist\",\n  \"submitter\": \"analyst07\",\n  \"securities\": [\n    \"Northwind Energy\"\n  ],\n  \"sovereignEntities\": [\n    \"Germany\"\n  ],\n  \"crossRegion\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. PATs",
+      "description": "List, submit and update PATs. Run 'List in-flight PATs' first: it sets patId.",
+      "item": [
+        {
+          "name": "List in-flight PATs (sets patId)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/pat",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat"
+              ]
+            },
+            "description": "In-flight PATs, soonest event first. Saves the first PAT's id as {{patId}}; after seeding this is normally the critical demo PAT (Control Group stuck, event in 3.5h)."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const rows = pm.response.json();",
+                  "if (Array.isArray(rows) && rows.length) {",
+                  "  pm.collectionVariables.set('patId', rows[0].id);",
+                  "  console.log('patId set to', rows[0].id, '-', rows[0].title);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List all PATs (any status)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/pat?status=all",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat"
+              ],
+              "query": [
+                {
+                  "key": "status",
+                  "value": "all"
+                }
+              ]
+            },
+            "description": "Includes approved and terminated PATs."
+          }
+        },
+        {
+          "name": "Submit a new PAT (sets newPatId)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat"
+              ]
+            },
+            "description": "Creates an in-flight PAT with its first gate (RM) pending. Saves its id as {{newPatId}}.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Rates outlook - TV interview\",\n  \"description\": \"Speaking at a television interview about the interest rate outlook. Will reference Contoso Bank.\",\n  \"eventType\": \"media\",\n  \"region\": \"AMER\",\n  \"city\": \"New York\",\n  \"eventTime\": \"{{eventIn30h}}\",\n  \"submitter\": \"analyst07\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 201) {",
+                  "  const pat = pm.response.json();",
+                  "  pm.collectionVariables.set('newPatId', pat.id);",
+                  "  console.log('newPatId set to', pat.id);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Approve pending gate (new PAT)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{newPatId}}/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{newPatId}}",
+                "events"
+              ]
+            },
+            "description": "Approves the pending gate of {{newPatId}}; the next gate becomes pending. Repeat to walk the PAT through RM -> SA -> CG (-> CC for media). When the last gate is approved the PAT is 'approved'. Returns 409 if the PAT is not in progress.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"gate_approved\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Approve a specific gate (new PAT)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{newPatId}}/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{newPatId}}",
+                "events"
+              ]
+            },
+            "description": "Same as above but names the gate. Run after 'Approve pending gate' (RM), when SA is pending. Returns 409 if the named gate isn't the pending one. Gates: RM, SA, CG, CC.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"gate_approved\",\n  \"gate\": \"SA\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Record a reminder (new PAT)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{newPatId}}/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{newPatId}}",
+                "events"
+              ]
+            },
+            "description": "Records a workflow reminder on the pending gate. Optional \"timestamp\" (ISO time).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"reminder_sent\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Approval Intelligence Agent",
+      "description": "Run the agent. Uses {{patId}} (set by 'List in-flight PATs').",
+      "item": [
+        {
+          "name": "Tick - run agent once (patId)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{patId}}/tick",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{patId}}",
+                "tick"
+              ]
+            },
+            "description": "One agent pass: tools, health, intervention, policy, message. If the response status is 'awaiting_confirmation', answer with a Resume request. Returns 409 while an escalation is waiting for an answer, 503 if Ollama is down, 502 if the model's answer keeps failing its checks (common with llama3.2 on the critical demo PAT; nothing is recorded, retry freely). Takes 20-30 s.",
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Resume - confirm escalation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{patId}}/resume",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{patId}}",
+                "resume"
+              ]
+            },
+            "description": "Answers an 'awaiting_confirmation' escalation question from the tick above. The LLM classifies the reply. Returns 409 if nothing is waiting (the agent doesn't always propose escalation).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"Yes, escalate it\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Resume - reject escalation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{patId}}/resume",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{patId}}",
+                "resume"
+              ]
+            },
+            "description": "Alternative to 'Resume - confirm escalation' (only one answer per question). Rejects the escalation; nothing is sent. Returns 409 if nothing is waiting.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"No, don't escalate\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Resume - unclear reply",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{patId}}/resume",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{patId}}",
+                "resume"
+              ]
+            },
+            "description": "An unclear reply makes the agent ask again (up to 2 times), then cancel. Returns 409 if nothing is waiting.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"hmm, maybe later\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Tick - simulate 2 hours later (patId)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{patId}}/tick",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{patId}}",
+                "tick"
+              ]
+            },
+            "description": "Runs the agent as if it were 2 hours from now. Useful to see cooldowns suppress a repeat alert.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"asOf\": \"{{asOfPlus2h}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Tick - new PAT",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{newPatId}}/tick",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{newPatId}}",
+                "tick"
+              ]
+            },
+            "description": "Runs the agent on the PAT created by 'Submit a new PAT'.",
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Monitor run - all in-flight PATs",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/monitor/run",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "monitor",
+                "run"
+              ]
+            },
+            "description": "Runs the agent for every in-flight PAT not waiting for confirmation. A PAT whose LLM answer keeps failing shows status 'failed' and the others still run; 503 if Ollama is down. Slow with the local model (several minutes for 20 PATs); raise Postman's request timeout if needed.",
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Tick - after the event (patId, terminates)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{patId}}/tick",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{patId}}",
+                "tick"
+              ]
+            },
+            "description": "10 hours from now the critical demo PAT's event has passed: the PAT is marked terminated without calling the LLM. Irreversible for this PAT; reseed with `uv run python -m pat.seed --in-flight-only` (MongoDB) or restart the API (in-memory).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"asOf\": \"{{asOfPlus10h}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Inspect",
+      "description": "Read state and history. Uses {{patId}}; switch to {{newPatId}} for your own PAT.",
+      "item": [
+        {
+          "name": "Health and decision history (patId)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{patId}}/health",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{patId}}",
+                "health"
+              ]
+            },
+            "description": "Current outlook, blocking gate, time remaining, the latest intervention, the full history, and any pending escalation question."
+          }
+        },
+        {
+          "name": "Notifications (patId)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{patId}}/notifications",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{patId}}",
+                "notifications"
+              ]
+            },
+            "description": "Notifications the agent produced (stored and logged; Teams delivery is future work)."
+          }
+        },
+        {
+          "name": "Approver coverage (patId)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{patId}}/coverage",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{patId}}",
+                "coverage"
+              ]
+            },
+            "description": "Whether the blocking approval group is working now and before the deadline."
+          }
+        },
+        {
+          "name": "Health and decision history (newPatId)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/pat/{{newPatId}}/health",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pat",
+                "{{newPatId}}",
+                "health"
+              ]
+            },
+            "description": "Same as above for the PAT you submitted."
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Chat command API",
+      "description": "The original chat feature. 'Start chat session' sets sessionId.",
+      "item": [
+        {
+          "name": "Start chat session (sets sessionId)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/chat",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chat"
+              ]
+            },
+            "description": "Starts a session. Usually returns status 'confirm' with pendingAction delete_draft. Saves sessionId.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"Delete my draft id XSSD1231.\",\n  \"screenName\": \"Home\",\n  \"userContext\": {\n    \"userId\": \"u-123\"\n  },\n  \"screenContext\": {\n    \"page\": \"drafts\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "if (body.sessionId) {",
+                  "  pm.collectionVariables.set('sessionId', body.sessionId);",
+                  "  console.log('sessionId set to', body.sessionId);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Start chat session - missing parameter",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/chat",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chat"
+              ]
+            },
+            "description": "No draft id given: the response asks for it. Then send 'Reply with draft id'.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"Delete my draft\",\n  \"screenName\": \"Home\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "if (body.sessionId) {",
+                  "  pm.collectionVariables.set('sessionId', body.sessionId);",
+                  "  console.log('sessionId set to', body.sessionId);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reply with draft id",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/chat/{{sessionId}}/message",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chat",
+                "{{sessionId}}",
+                "message"
+              ]
+            },
+            "description": "Answers a missing-parameter question.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"draft id XSSD1231\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Confirm action",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/chat/{{sessionId}}/message",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chat",
+                "{{sessionId}}",
+                "message"
+              ]
+            },
+            "description": "Approves the pending action; the response contains executeCommand.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"Yes, delete it\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Cancel action",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/chat/{{sessionId}}/message",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chat",
+                "{{sessionId}}",
+                "message"
+              ]
+            },
+            "description": "Alternative to 'Confirm action': start a new session first, then send this instead of confirming. Status 'cancelled'. Returns 404 if the session has already finished.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"No\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Get chat session state",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/chat/{{sessionId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chat",
+                "{{sessionId}}"
+              ]
+            },
+            "description": "Current prompt or final result of the session."
+          }
+        }
+      ]
+    }
+  ]
+}

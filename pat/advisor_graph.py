@@ -1,14 +1,15 @@
 """Submission Advisor: predicts and explains a PAT's approval outlook before it is submitted.
 
-    extract_signals (LLM) -> validate_signals -> compute_outlook
-      -> assess_risk (LLM) -> recommend_actions (LLM) -> summarise (LLM)
-      -> validate_output -> (summarise again once | respond)
+    extract_signals (LLM) -> compute_outlook -> assess_risk (LLM)
+      -> recommend_actions (LLM) -> summarise (LLM) -> respond
 
 LLM nodes read the request text and the computed facts; code computes every
-number and checks every LLM output.
+number and checks every LLM answer. A rejected answer is retried with
+feedback; if it keeps failing, the request fails (no fallbacks).
 """
 
 import json
+import logging
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -33,8 +34,9 @@ from pat.models import (
 from pat.predict import candidate_risk_drivers, current_loads
 from pat.runtime import PatContext
 
-MAX_SUMMARY_RETRIES = 1
 MAX_RECOMMENDED_ACTIONS = 6
+
+logger = logging.getLogger(__name__)
 
 
 class AdvisorState(TypedDict, total=False):
@@ -48,9 +50,6 @@ class AdvisorState(TypedDict, total=False):
     risk_drivers: list[dict[str, Any]]
     actions: list[dict[str, Any]]
     summary: str
-    summary_source: str
-    summary_attempts: int
-    summary_feedback: str | None
     response: dict[str, Any]
 
 
@@ -127,7 +126,17 @@ def _facts_json(state: AdvisorState) -> str:
 
 
 def extract_signals(state: AdvisorState) -> dict[str, Any]:
+    """LLM lists names from the request text; every name must appear in that text."""
     request = _request(state)
+    text = _request_text(request)
+
+    def check(result: SignalExtraction) -> list[str]:
+        names = result.securities + result.sovereign_entities + result.sensitive_topics
+        _, invented = filter_entities(names, text)
+        if invented:
+            return ["these items are not written in the request text: " + ", ".join(invented)]
+        return []
+
     result = pat_llm.invoke_structured(
         SignalExtraction,
         [
@@ -141,28 +150,29 @@ def extract_signals(state: AdvisorState) -> dict[str, Any]:
                 "Never put a company in sensitive_topics. Do not infer names that are not written. "
                 "Return empty lists when nothing applies.",
             ),
-            ("human", _request_text(request)),
+            ("human", text),
         ],
         "advisor.extract_signals",
+        check,
     )
-    return {"signals": result.model_dump() if result else {}}
-
-
-def validate_signals(state: AdvisorState) -> dict[str, Any]:
-    """Keep only extracted entities that appear in the user's own text."""
-    request = _request(state)
-    text = _request_text(request)
-    raw = state.get("signals") or {}
-    securities, rejected_securities = filter_entities(raw.get("securities", []), text)
-    sovereigns, rejected_sovereigns = filter_entities(raw.get("sovereign_entities", []), text)
-    topics, rejected_topics = filter_entities(raw.get("sensitive_topics", []), text)
     signals = ExtractedSignals(
-        securities=securities,
-        sovereign_entities=sovereigns,
-        sensitive_topics=topics,
-        rejected=rejected_securities + rejected_sovereigns + rejected_topics,
+        securities=_dedupe(result.securities),
+        sovereign_entities=_dedupe(result.sovereign_entities),
+        sensitive_topics=_dedupe(result.sensitive_topics),
+    )
+    logger.info(
+        "Advisor signals: %d securities, %d sovereign entities, %d sensitive topics",
+        len(signals.securities), len(signals.sovereign_entities), len(signals.sensitive_topics),
     )
     return {"signals": signals.model_dump(mode="json")}
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    seen: list[str] = []
+    for item in (item.strip() for item in items):
+        if item and item not in seen:
+            seen.append(item)
+    return seen
 
 
 def compute_outlook(state: AdvisorState, runtime: Runtime[PatContext]) -> dict[str, Any]:
@@ -202,6 +212,13 @@ def compute_outlook(state: AdvisorState, runtime: Runtime[PatContext]) -> dict[s
         "similarPats": similar.model_dump(mode="json", by_alias=True, exclude={"examples"}),
         "riskDrivers": [driver.model_dump(include={"id", "label", "detail", "impact"}) for driver in candidates],
     }
+    logger.info(
+        "Advisor outlook for %s %s event in %.1f h: %d%% on time (%s confidence), "
+        "P50 %.1f h, similar PATs on time %d%%, %d risk drivers: %s",
+        request.region, request.event_type, outlook.hours_to_event, outlook.probability_pct,
+        outlook.confidence, outlook.hours_to_complete_p50, similar.on_time_rate_pct,
+        len(candidates), [driver.id for driver in candidates],
+    )
     return {
         "outlook": outlook.model_dump(mode="json"),
         "similar": similar.model_dump(mode="json"),
@@ -217,6 +234,21 @@ def assess_risk(state: AdvisorState) -> dict[str, Any]:
         return {"risk_drivers": []}
     impact_order = {"high": 0, "medium": 1, "low": 2}
     by_id = {driver.id: driver for driver in candidates}
+    allowed = allowed_numbers(state["facts"])
+    gates = _allowed_gates(state)
+
+    def check(result: BaseModel) -> list[str]:
+        if not result.drivers:
+            return ["rank at least one risk driver"]
+        problems = []
+        for item in result.drivers:
+            why = item.why.strip()
+            if not why:
+                problems.append(f"the explanation for {item.id} is empty")
+            for problem in grounding_problems(why, allowed, gates):
+                problems.append(f"the explanation for {item.id} has {problem}")
+        return problems
+
     result = pat_llm.invoke_structured(
         _risk_ranking_schema(list(by_id)),
         [
@@ -229,46 +261,41 @@ def assess_risk(state: AdvisorState) -> dict[str, Any]:
             ("human", _facts_json(state)),
         ],
         "advisor.assess_risk",
+        check,
     )
-    allowed = allowed_numbers(state["facts"])
-    gates = _allowed_gates(state)
     ranked: list[RiskDriver] = []
-    for item in (result.drivers if result else []):
-        driver = by_id.get(item.id)
-        if driver is None or item.id in {seen.id for seen in ranked}:
-            continue
-        why = item.why.strip()
-        driver = driver.model_copy(update={"why": why if why and not grounding_problems(why, allowed, gates) else None})
-        ranked.append(driver)
-    # Never hide a driver the LLM skipped; append them by impact.
-    seen = {driver.id for driver in ranked}
+    for item in result.drivers:
+        if item.id not in {seen.id for seen in ranked}:
+            ranked.append(by_id[item.id].model_copy(update={"why": item.why.strip()}))
+    # Drivers the LLM didn't rank are still facts: list them after the ranked ones.
+    seen_ids = {driver.id for driver in ranked}
     ranked += sorted(
-        (driver for driver in candidates if driver.id not in seen),
+        (driver for driver in candidates if driver.id not in seen_ids),
         key=lambda driver: impact_order[driver.impact],
     )
     return {"risk_drivers": [driver.model_dump(mode="json") for driver in ranked]}
 
 
-def _default_actions(state: AdvisorState, catalogue: dict[str, dict[str, Any]]) -> list[str]:
-    request = _request(state)
-    signals = state["signals"]
-    ids = []
-    if state["outlook"]["hours_to_event"] < load_config()["lateSubmissionHours"]:
-        ids.append("submit_now")
-    ids.append("verify_event_details")
-    if request.securities or signals.get("securities") or signals.get("sovereign_entities"):
-        ids.append("review_securities")
-    ids.append("enable_monitoring")
-    if any(step["gate"] == "CG" for step in state["outlook"]["journey"]) and state["outlook"]["probability"] < 0.9:
-        ids.append("contact_cg_early")
-    return [action_id for action_id in ids if action_id in catalogue]
-
-
 def recommend_actions(state: AdvisorState) -> dict[str, Any]:
-    """LLM picks actions from the catalogue; code checks and fills in reasons."""
+    """LLM picks actions from the catalogue and explains each one."""
     catalogue = {action["id"]: action for action in load_config()["advisorActions"]}
     facts = dict(state["facts"])
     facts["rankedDrivers"] = [driver["id"] for driver in state["risk_drivers"]]
+    allowed = allowed_numbers(state["facts"])
+    gates = _allowed_gates(state)
+
+    def check(result: BaseModel) -> list[str]:
+        if not result.actions:
+            return ["choose at least one action"]
+        problems = []
+        for item in result.actions:
+            reason = item.reason.strip()
+            if not reason:
+                problems.append(f"the reason for {item.id} is empty")
+            for problem in grounding_problems(reason, allowed, gates):
+                problems.append(f"the reason for {item.id} has {problem}")
+        return problems
+
     result = pat_llm.invoke_structured(
         _action_choice_schema(list(catalogue)),
         [
@@ -282,20 +309,15 @@ def recommend_actions(state: AdvisorState) -> dict[str, Any]:
             ("human", json.dumps(facts, indent=1, default=str)),
         ],
         "advisor.recommend_actions",
+        check,
     )
-    allowed = allowed_numbers(state["facts"])
-    gates = _allowed_gates(state)
     chosen: list[RecommendedAction] = []
-    picks = [(item.id, item.reason.strip()) for item in result.actions] if result else []
-    if not picks:
-        picks = [(action_id, "") for action_id in _default_actions(state, catalogue)]
-    for action_id, reason in picks:
-        if action_id in {action.id for action in chosen}:
+    for item in result.actions:
+        if item.id in {action.id for action in chosen}:
             continue
-        action = catalogue[action_id]
-        if not reason or grounding_problems(reason, allowed, gates):
-            reason = action["description"]
-        chosen.append(RecommendedAction(id=action_id, phase=action["phase"], label=action["label"], reason=reason))
+        action = catalogue[item.id]
+        chosen.append(RecommendedAction(id=item.id, phase=action["phase"], label=action["label"], reason=item.reason.strip()))
+    logger.info("Advisor recommended actions: %s", [action.id for action in chosen[:MAX_RECOMMENDED_ACTIONS]])
     return {"actions": [action.model_dump(mode="json") for action in chosen[:MAX_RECOMMENDED_ACTIONS]]}
 
 
@@ -304,67 +326,31 @@ def summarise(state: AdvisorState) -> dict[str, Any]:
     facts["topRiskDrivers"] = [
         {"label": driver["label"], "detail": driver["detail"]} for driver in state["risk_drivers"][:3]
     ]
-    instructions = (
-        "Write a short approval outlook for the analyst who is about to submit this public "
-        "appearance request: how likely approval before the event is, the expected timing, which "
-        "review is likely to take longest, and the main risk. Three or four plain sentences. "
-        "Use only numbers that appear in the JSON, written the same way. Do not invent numbers or reviews."
-    )
-    feedback = state.get("summary_feedback")
-    if feedback:
-        instructions += f"\n\nYour previous summary was rejected: {feedback}. Fix this."
+    allowed = allowed_numbers(state["facts"])
+    gates = _allowed_gates(state)
+
+    def check(result: AdvisorSummary) -> list[str]:
+        summary = result.summary.strip()
+        if not summary:
+            return ["the summary is empty"]
+        return grounding_problems(summary, allowed, gates)
+
     result = pat_llm.invoke_structured(
         AdvisorSummary,
-        [("system", instructions), ("human", json.dumps(facts, indent=1, default=str))],
+        [
+            (
+                "system",
+                "Write a short approval outlook for the analyst who is about to submit this public "
+                "appearance request: how likely approval before the event is, the expected timing, which "
+                "review is likely to take longest, and the main risk. Three or four plain sentences. "
+                "Use only numbers that appear in the JSON, written the same way. Do not invent numbers or reviews.",
+            ),
+            ("human", json.dumps(facts, indent=1, default=str)),
+        ],
         "advisor.summarise",
+        check,
     )
-    return {
-        "summary": result.summary.strip() if result else "",
-        "summary_attempts": state.get("summary_attempts", 0) + 1,
-    }
-
-
-def _template_summary(state: AdvisorState) -> str:
-    config = load_config()
-    outlook = Outlook.model_validate(state["outlook"])
-    slowest = max(
-        (step for step in outlook.journey if step.expected_hours_p50 is not None),
-        key=lambda step: step.expected_hours_p50,
-        default=None,
-    )
-    likelihood = (
-        "likely" if outlook.probability >= config["healthBands"]["onTrack"]
-        else "at risk of not being" if outlook.probability >= config["healthBands"]["atRisk"]
-        else "unlikely to be"
-    )
-    parts = [
-        f"This PAT is {likelihood} approved before the event: {outlook.probability_pct}% of simulated "
-        f"approval journeys finish in time ({outlook.confidence} confidence).",
-        f"Approval is expected in about {outlook.hours_to_complete_p50} hours; the event starts in "
-        f"{outlook.hours_to_event} hours.",
-    ]
-    if slowest:
-        parts.append(f"{slowest.display_name} review is expected to take longest.")
-    if state["risk_drivers"]:
-        parts.append(f"Main risk: {state['risk_drivers'][0]['detail']}")
-    return " ".join(parts)
-
-
-def validate_output(state: AdvisorState) -> dict[str, Any]:
-    summary = state.get("summary", "")
-    problems = (
-        grounding_problems(summary, allowed_numbers(state["facts"]), _allowed_gates(state))
-        if summary else ["empty summary"]
-    )
-    if not problems:
-        return {"summary_source": "llm", "summary_feedback": None}
-    if state.get("summary_attempts", 0) <= MAX_SUMMARY_RETRIES:
-        return {"summary_feedback": "; ".join(problems)}
-    return {"summary": _template_summary(state), "summary_source": "template", "summary_feedback": None}
-
-
-def route_after_validation(state: AdvisorState) -> Literal["summarise", "respond"]:
-    return "summarise" if state.get("summary_feedback") else "respond"
+    return {"summary": result.summary.strip()}
 
 
 def _suggested_monitoring(state: AdvisorState) -> list[str]:
@@ -394,7 +380,6 @@ def respond(state: AdvisorState) -> dict[str, Any]:
         risk_drivers=[RiskDriver.model_validate(item) for item in state["risk_drivers"]],
         recommended_actions=[RecommendedAction.model_validate(item) for item in state["actions"]],
         summary=state["summary"],
-        summary_source=state.get("summary_source", "template"),
         suggested_monitoring=_suggested_monitoring(state),
     )
     return {"response": response.model_dump(mode="json")}
@@ -402,23 +387,17 @@ def respond(state: AdvisorState) -> dict[str, Any]:
 
 builder = StateGraph(AdvisorState, context_schema=PatContext)
 builder.add_node("extract_signals", extract_signals)
-builder.add_node("validate_signals", validate_signals)
 builder.add_node("compute_outlook", compute_outlook)
 builder.add_node("assess_risk", assess_risk)
 builder.add_node("recommend_actions", recommend_actions)
 builder.add_node("summarise", summarise)
-builder.add_node("validate_output", validate_output)
 builder.add_node("respond", respond)
 builder.add_edge(START, "extract_signals")
-builder.add_edge("extract_signals", "validate_signals")
-builder.add_edge("validate_signals", "compute_outlook")
+builder.add_edge("extract_signals", "compute_outlook")
 builder.add_edge("compute_outlook", "assess_risk")
 builder.add_edge("assess_risk", "recommend_actions")
 builder.add_edge("recommend_actions", "summarise")
-builder.add_edge("summarise", "validate_output")
-builder.add_conditional_edges(
-    "validate_output", route_after_validation, {"summarise": "summarise", "respond": "respond"}
-)
+builder.add_edge("summarise", "respond")
 builder.add_edge("respond", END)
 
 

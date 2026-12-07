@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 
 from pat.models import Notification
 
-logger = logging.getLogger("pat")
+logger = logging.getLogger(__name__)
 
 
 class Notifier(ABC):

@@ -1,6 +1,7 @@
 """REST endpoints for the PAT AI Intelligence prototype, mounted at /pat."""
 
 import logging
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -9,6 +10,8 @@ from fastapi import APIRouter, Body, HTTPException
 
 from pat.advisor_graph import builder as advisor_builder
 from pat.advisor_graph import run_advisor
+from pat import llm as pat_llm
+from llm_service import LLMOutputError
 from pat.config import gate_path, load_config
 from pat.data import new_in_flight_id
 from pat.models import (
@@ -34,7 +37,7 @@ from pat.repository import InMemoryPatRepository, build_repository
 from pat.runtime import PatContext
 from pat.seed import seed
 
-logger = logging.getLogger("pat")
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/pat", tags=["PAT AI Intelligence"])
 
@@ -50,6 +53,7 @@ _services: PatServices | None = None
 
 
 def build_services(checkpointer: Any) -> PatServices:
+    started = time.perf_counter()
     repo = build_repository()
     history = repo.load_history()
     if not history and isinstance(repo, InMemoryPatRepository):
@@ -57,11 +61,18 @@ def build_services(checkpointer: Any) -> PatServices:
         seed(repo)
         history = repo.load_history()
     if not history:
+        logger.error("No PAT history in %s; run `uv run python -m pat.seed`", type(repo).__name__)
         raise HTTPException(
             status_code=503,
             detail="No PAT history found. Run `uv run python -m pat.seed` to load synthetic data.",
         )
-    context = PatContext(repo=repo, model=PredictionModel(history, load_config()), notifier=LogNotifier())
+    model = PredictionModel(history, load_config())
+    context = PatContext(repo=repo, model=model, notifier=LogNotifier())
+    logger.info(
+        "PAT services ready in %.1fs: %s, %d historical PATs, %d in flight, %d prediction segments",
+        time.perf_counter() - started, type(repo).__name__, len(history),
+        len(repo.list_pats("in_progress")), len(model.segments),
+    )
     return PatServices(
         context=context,
         advisor=advisor_builder.compile(),
@@ -96,6 +107,7 @@ def _tick_response(pat_id: str, result: dict[str, Any]) -> TickResponse:
     assessment = result.get("assessment") or None
     if interrupts:
         payload = interrupts[0].value
+        logger.info("PAT %s is waiting for a person to confirm %s", pat_id, payload.get("action"))
         return TickResponse(
             pat_id=pat_id,
             status="awaiting_confirmation",
@@ -128,6 +140,7 @@ def advise(request: AdviseRequest) -> AdvisorResponse:
     if request.event_time <= as_of:
         raise HTTPException(status_code=422, detail="eventTime must be in the future")
     pat_request = PatRequest.model_validate(request.model_dump(exclude={"as_of"}))
+    pat_llm.ensure_available()
     return run_advisor(services.advisor, services.context, pat_request, as_of)
 
 
@@ -169,6 +182,10 @@ def submit_pat(request: PatRequest) -> Pat:
     pat = Pat(**request.model_dump(), id=new_in_flight_id(), submitted_at=now, gates=gates)
     services.context.repo.save_pat(pat)
     services.context.repo.add_event(GateEvent(pat_id=pat.id, type="submitted", gate=path[0], timestamp=now))
+    logger.info(
+        "Submitted PAT %s: %s %s event in %s, gates %s",
+        pat.id, request.region, request.event_type, request.event_time.isoformat(), path,
+    )
     return pat
 
 
@@ -202,6 +219,11 @@ def add_event(pat_id: str, request: GateEventRequest) -> Pat:
             pat.completed_at = timestamp
     repo.save_pat(pat)
     repo.add_event(GateEvent(pat_id=pat.id, type=request.type, gate=gate, timestamp=timestamp))
+    pending_now = pat.pending_gate()
+    logger.info(
+        "PAT %s: %s on gate %s; now %s", pat.id, request.type, gate,
+        f"pending at {pending_now.gate}" if pending_now else pat.status,
+    )
     if pat.status == "approved":
         repo.add_event(GateEvent(pat_id=pat.id, type="approved", timestamp=timestamp))
     return pat
@@ -218,6 +240,7 @@ def tick(pat_id: str, request: TickRequest = Body(default_factory=TickRequest)) 
     _get_pat(services, pat_id)
     if pending_interrupt(services.monitor, pat_id):
         raise HTTPException(status_code=409, detail="An escalation is awaiting confirmation; use /resume first")
+    pat_llm.ensure_available()
     result = start_tick(services.monitor, services.context, pat_id, request.as_of)
     return _tick_response(pat_id, result)
 
@@ -231,6 +254,7 @@ def resume(pat_id: str, request: ResumeRequest) -> TickResponse:
     _get_pat(services, pat_id)
     if not pending_interrupt(services.monitor, pat_id):
         raise HTTPException(status_code=409, detail="Nothing is awaiting confirmation for this PAT")
+    pat_llm.ensure_available()
     result = resume_tick(services.monitor, services.context, pat_id, request.message)
     return _tick_response(pat_id, result)
 
@@ -242,12 +266,24 @@ def resume(pat_id: str, request: ResumeRequest) -> TickResponse:
 @router.post("/monitor/run", response_model=list[TickResponse])
 def monitor_run(request: TickRequest = Body(default_factory=TickRequest)) -> list[TickResponse]:
     services = get_services()
+    pat_llm.ensure_available()
     responses = []
     for pat in services.context.repo.list_pats("in_progress"):
         if pending_interrupt(services.monitor, pat.id):
             continue
-        result = start_tick(services.monitor, services.context, pat.id, request.as_of)
+        try:
+            result = start_tick(services.monitor, services.context, pat.id, request.as_of)
+        except LLMOutputError as error:
+            # One PAT's unusable LLM answer doesn't stop the others. An unreachable
+            # LLM (LLMUnavailableError) still fails the whole run with 503.
+            logger.error("Monitor run: PAT %s failed: %s", pat.id, error)
+            responses.append(TickResponse(pat_id=pat.id, status="failed", message=str(error)))
+            continue
         responses.append(_tick_response(pat.id, result))
+    counts: dict[str, int] = {}
+    for response in responses:
+        counts[response.status] = counts.get(response.status, 0) + 1
+    logger.info("Monitor run finished for %d PATs: %s", len(responses), counts)
     return responses
 
 

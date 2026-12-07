@@ -31,8 +31,17 @@ Never add real PAT records, real people's names, or real firm branding to code, 
 ### 4. In the PAT code, the LLM reasons and code computes
 
 - Every number (probabilities, durations, countdowns, risk %) comes from code.
-- LLM output is always checked (`pat/guards.py`), can be overridden by policy (`policy_check`), and has a code fallback for when the LLM fails.
+- LLM output is always checked (`pat/guards.py`) and can be overridden by policy rules (`policy_check`).
 - Keep this design in any change.
+
+### 4a. No fallbacks, anywhere (chat and PAT)
+
+Never substitute code-written text, defaults or "safe" values for an LLM answer. The user explicitly wants failures surfaced:
+
+- **LLM unreachable, model missing, or timed out:** raise `LLMUnavailableError`, which becomes HTTP **503**. LLM-backed endpoints call `pat_llm.ensure_available()` / `ensure_chat_llm_available()` before doing any work.
+- **Answer fails a check:** `llm_service.call_with_retries` retries with feedback, up to `MAX_RETRIES` (2) times, then raises `LLMOutputError`, which becomes HTTP **502** naming the step and problems.
+- **Never catch these errors in a node.** Let them propagate; `chat.py` turns them into HTTP responses.
+- **Policy rules are not fallbacks.** Deterministic rules applied to a valid LLM decision (`policy_check`, the health severity rule) are allowed.
 
 ### 5. Git workflow
 
@@ -50,6 +59,7 @@ Never add real PAT records, real people's names, or real firm branding to code, 
 | Chat graph edges | `langgraph_workflow.mmd` |
 | PAT graph edges, nodes or LLM call sites | `docs/pat_workflows.md` |
 | Commands, setup, endpoints or env vars | `README.md` (Mac and Windows sections) |
+| Endpoints, request bodies or response fields | `postman/langc-course.postman_collection.json` (Postman v2.1; keep requests runnable in folder order) |
 | PAT milestones or design decisions | Status section of `docs/pat_prototype_plan.md` |
 | Architecture or conventions | This file |
 
@@ -74,7 +84,9 @@ Stack:
 ```
 run.py                  API launcher: startup options + hidden MongoDB prompt, then uvicorn
 startup.py              Shared startup settings (configure(), argparse options)
-chat.py                 FastAPI app; /chat endpoints; mounts pat.api.router
+chat.py                 FastAPI app; /chat endpoints; /health; LLM error handlers (503/502); mounts pat.api.router
+llm_service.py          LLM availability check, LLMUnavailableError/LLMOutputError, call_with_retries (shared by chat and PAT)
+logging_config.py       Central logging: dictConfig, console + rotating logs/app.log, request-id filter, text/JSON
 chat_graph.py           Chat StateGraph, module-level llm, checkpointer selection
 chat_models.py          Chat request models
 chat_response.py        ChatResponse (status Literal must list every status a node sets)
@@ -101,6 +113,8 @@ tests/
   test_chat_workflow.py Chat graph tests
   test_pat_*.py         PAT tests (predict, advisor, monitor, api)
   pat_fakes.py          Shared PAT fixtures and FakeLLM
+postman/
+  langc-course.postman_collection.json  Postman collection for every endpoint (variables: baseUrl, patId, newPatId, sessionId)
 docs/
   pat_prototype_plan.md Design, milestones, status, decisions made while building
   pat_workflows.md      Mermaid flowcharts of both PAT graphs, LLM nodes highlighted
@@ -143,6 +157,11 @@ There is no `.env` file. Settings are environment variables, set at startup by `
 | `MONGODB_TIMEOUT_MS` | `--mongodb-timeout-ms` | `5000` | Both |
 | `PAT_LLM_PROVIDER` | `--llm-provider` | `ollama` | `pat/llm.py` (any `init_chat_model` provider) |
 | `PAT_LLM_MODEL` | `--llm-model` | `llama3.2:latest` | `pat/llm.py` |
+| `LOG_LEVEL` | `--log-level` | `INFO` | `logging_config.py` |
+| `LOG_FILE` | `--log-file` / `--no-log-file` | `logs/app.log` | `logging_config.py` (rotating, 5 MB x 5) |
+| `LOG_FORMAT` | `--log-format` | `text` | `logging_config.py` (`text` or `json`) |
+| `LLM_TIMEOUT_S` | environment only | `120` | `llm_service.py`: per-call timeout; a timeout becomes 503 |
+| `OLLAMA_HOST` | environment only | `http://localhost:11434` | `llm_service.py`: availability check |
 
 To add a setting: add an option in `startup.add_arguments()`, map it in `configure()`, read it with `os.getenv` where it is used, and document it in `README.md`. Never add a command-line option for a secret; secrets go through the hidden prompt or the environment.
 
@@ -199,7 +218,7 @@ HTTP (pat/api.py)
 
 ### Submission Advisor (`advisor_graph.py`)
 
-- **Flow:** `extract_signals` (LLM) → `validate_signals` → `compute_outlook` → `assess_risk` (LLM) → `recommend_actions` (LLM) → `summarise` (LLM) → `validate_output` → (`summarise` again, once | `respond`).
+- **Flow:** `extract_signals` (LLM) → `compute_outlook` → `assess_risk` (LLM) → `recommend_actions` (LLM) → `summarise` (LLM) → `respond`. Each LLM node passes its checks as `validate` to `invoke_structured`.
 - **Single pass:** compiled without a checkpointer.
 - **Risk ranking:** risk-driver ids come from `predict.candidate_risk_drivers`, and the LLM ranks them through a dynamic `Literal` schema.
 - **Recommended actions:** the ids come from `advisorActions` in the config.
@@ -211,7 +230,8 @@ HTTP (pat/api.py)
   - `confirm_escalation` (interrupt) → `classify_escalation_reply` (LLM)
   - `draft_message` (LLM) → `emit_notification` → `record`
 - **Threads and ticks:** each PAT has one thread, `thread_id = "pat:<id>"`. Each `/tick` is a new run on that thread; `start_tick` resets every per-run state field.
-- **Fallback:** if tool calling fails, or the LLM makes no tool calls, `agent_reason` falls back to `run_all_tools`. `reasoning_mode` records which path ran: `tools` or `fallback`.
+- **Tool calls are required:** `agent_reason` must make at least one valid tool call. If the LLM answers without one, it is nudged up to `MAX_RETRIES` times, then `LLMOutputError` is raised. Unknown tool names get an error `ToolMessage` back so the LLM can correct itself.
+- **Failed runs:** a failed run records nothing and sends nothing. The next `start_tick` on the same thread starts cleanly (tested).
 - **`load_state` computes the core facts** that every LLM prompt starts from:
   - `keyFacts`: plain-English sentences, because the 3B model confused "hours pending" with "hours left".
   - `gateStatus`, `prediction`, `coverage`, `reminders`.
@@ -244,9 +264,7 @@ HTTP (pat/api.py)
 - `ungrounded_gates()`: gate codes must be on this PAT's path.
 - `filter_entities()`: extracted names must appear, words in order, in the user's own text.
 - `time_left_problems()`: any "N hours left/remaining/until/before" phrase must be within 0.6 hours of the real time left.
-- On failure:
-  - The advisor summary retries once with feedback, then uses a template.
-  - Every other node uses a template or catalogue text.
+- **How the checks are used:** each LLM node builds a `check(result) -> list[str]` from these functions and passes it to `pat_llm.invoke_structured(..., validate=check)`. Problems become retry feedback; after `MAX_RETRIES` the request fails with 502. There are no templates.
 
 ### Data and storage
 
@@ -279,6 +297,22 @@ HTTP (pat/api.py)
 - `GET /pat/{id}/health`
 - `GET /pat/{id}/notifications`
 - `GET /pat/{id}/coverage`
+- `GET /health` (in `chat.py`): LLM and MongoDB status; 200 ok, 503 unavailable
+
+## Logging
+
+- **Configuration:** `logging_config.py` is the only place logging is configured. `run.py` and `pat.seed` call `setup_logging()`; the API's lifespan applies it again inside uvicorn workers, and `run.py` passes the same config to uvicorn as `log_config`.
+- **Never in modules:** don't call `basicConfig`, add handlers, set levels or set `propagate` in a module.
+- **Loggers:** every module uses `logger = logging.getLogger(__name__)` (names like `pat.monitor_graph`, `llm_service`). Use `%s` arguments, not f-strings, in log calls.
+- **Request ids:** the `log_requests` middleware in `chat.py` sets `logging_config.request_id_var` for each request, and the filter puts it on every line. Graph nodes inherit it, so there's no need to pass ids around.
+- **Levels:**
+  - INFO: one line per decision or outcome, with the facts behind it.
+  - WARNING: recoverable problems (rejected LLM answers, 4xx).
+  - ERROR: failures.
+  - DEBUG: full prompts, answers, notes and parameter values.
+- **Never log secrets:** never log `MONGODB_URI` or any connection string. Request text and prompts are DEBUG-only.
+- **New decision points:** when adding a node or decision, log what was decided and why at INFO, in the same style as the existing `Health for ...` and `Policy for ...` lines.
+- **Tests:** test modules add a `NullHandler` to the root logger so expected warnings don't print. Assert on logs with `self.assertLogs("<logger name>", level)`.
 
 ## Testing
 
@@ -296,7 +330,10 @@ HTTP (pat/api.py)
 - **`FakeLLM`** is patched in with `patch.object(pat.llm, "llm", FakeLLM(...))`.
   - It answers `with_structured_output` calls by **schema class name**. Dynamic schemas are named `RiskRanking`, `ActionChoices` and `InterventionChoice`.
   - It plays a scripted tool conversation for `bind_tools` (see `default_tool_script()`).
-  - Override a handler with `FakeLLM({"HealthJudgement": fn})`. A handler may return a dict, a model, or an `Exception` (which is raised, simulating LLM failure).
+  - Override a handler with `FakeLLM({"HealthJudgement": fn})`. A handler may return a dict, a model, or an `Exception`, which is raised: `httpx.ConnectError` simulates an unreachable LLM (no retry), anything else a bad answer (retried).
+  - `pat_fakes.human_json(messages)` finds the facts JSON, and `pat_fakes.feedback(messages)` returns the retry feedback (or `None` on the first attempt).
+  - With no `tool_script`, the fake tool model calls `get_gate_status` once, then answers.
+  - API tests patch `pat.llm.ensure_available` (and `chat.ensure_chat_llm_available` / `chat.check_llm` where relevant), because the real check calls Ollama.
 - **API tests** call `pat.api.set_services(PatServices(...))` with in-memory parts, and reset it afterwards.
 - **Live runs:** start `ollama serve`, optionally seed MongoDB, run uvicorn, then use the README examples. The server log shows each LLM request and response, and any output the guards rejected.
 
@@ -305,15 +342,14 @@ HTTP (pat/api.py)
 - **Add a monitor action:**
   1. Add it to `monitorActions` in `pat_config.json`. Available keys: `id`, `label`, `description`, `audience`, `cooldownHours`, and optionally `respectsCoverage`, `requiresConfirmation`, `requiresHealth`, `maxPerPat`. The LLM's `Literal` schema picks it up automatically.
   2. If it introduces a new `audience`, extend `Notification.audience` in `models.py` and `_recipient()` in `monitor_graph.py`.
-  3. Update `_default_intervention()` if the no-LLM fallback should use it.
-- **Add an advisor action:** add it to `advisorActions` (`phase` is `before_submit` or `after_submit`). Optionally add it to `_default_actions()`.
+- **Add an advisor action:** add it to `advisorActions` (`phase` is `before_submit` or `after_submit`).
 - **Add an agent tool:**
   1. Write `fn(ctx: ToolContext) -> dict` in `pat/tools.py` and register it in `TOOL_FUNCTIONS`. Tools take no LLM arguments.
   2. Its output joins the evidence that LLM text is checked against.
   3. Update the tool list in `docs/pat_workflows.md`.
 - **Add an LLM node:**
-  1. Define a Pydantic output schema and call `pat_llm.invoke_structured(Schema, messages, "graph.node")`. It returns `None` on failure, so write a code fallback.
-  2. Check any text with `guards`.
+  1. Define a Pydantic output schema and call `pat_llm.invoke_structured(Schema, messages, "graph.node", validate=check)`. It returns a valid answer or raises; never catch the error or add a fallback.
+  2. Build `check` from `guards` (grounded numbers and gates, time left, non-empty).
   3. Add a default handler in `tests/pat_fakes.default_handlers()` keyed by the schema class name.
   4. Wire the edges and update `docs/pat_workflows.md`.
 - **Add a field to `MonitorState`:** also reset it in `start_tick`, because threads are reused across ticks.
@@ -337,6 +373,7 @@ HTTP (pat/api.py)
 - **Local model limits:** `llama3.2` takes about 5–8 seconds per call. An advisor run takes about 35 seconds and an agent tick about 20–30 seconds. The model sometimes chooses weak actions or misreads facts; the guards and policy exist for that, so don't remove them to make output "nicer".
 - **Ollama context:** Ollama's default context is about 4k tokens, so keep prompts compact. Facts are JSON with short keys.
 - **Interrupted threads:** `pending_interrupt()` inspects the thread. `/tick` refuses to start while an escalation question is open.
+- **502s with the local model:** with `llama3.2`, the critical demo PAT's tick often fails with 502, because the model writes "25 hours left" (it means 25 hours *pending*; 3.5 hours are left). That's the no-fallback rule working. Don't loosen the time-left check to make it pass.
 
 ## Status
 

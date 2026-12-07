@@ -177,10 +177,6 @@ class ExtractedSignals(CamelModel):
     securities: list[str] = Field(default_factory=list)
     sovereign_entities: list[str] = Field(default_factory=list)
     sensitive_topics: list[str] = Field(default_factory=list)
-    rejected: list[str] = Field(
-        default_factory=list,
-        description="Entities the LLM proposed that were not found in the request text.",
-    )
 
 
 class RecommendedAction(CamelModel):
@@ -207,7 +203,6 @@ class AdvisorResponse(CamelModel):
     risk_drivers: list[RiskDriver]
     recommended_actions: list[RecommendedAction]
     summary: str
-    summary_source: Literal["llm", "template"]
     suggested_monitoring: list[str]
 
 
@@ -219,13 +214,12 @@ class AdvisorResponse(CamelModel):
 class HealthAssessment(CamelModel):
     health: Health
     computed_health: Health
-    llm_health: Health | None = None
+    llm_health: Health
     overridden: bool = False
     termination_risk_pct: int
     blocking_gate: GateCode | None
     time_remaining_hours: float
     explanation: str
-    explanation_source: Literal["llm", "template"]
 
 
 class Notification(CamelModel):
@@ -243,7 +237,6 @@ class Notification(CamelModel):
     recommended_steps: list[str] = Field(default_factory=list)
     reminder_count: int
     links: dict[str, str] = Field(default_factory=dict)
-    source: Literal["llm", "template"]
 
 
 class InterventionRecord(CamelModel):
@@ -251,7 +244,6 @@ class InterventionRecord(CamelModel):
     pat_id: str
     created_at: datetime
     as_of: datetime
-    reasoning_mode: Literal["tools", "fallback"]
     tool_calls: list[str] = Field(default_factory=list)
     agent_notes: str = ""
     assessment: HealthAssessment
@@ -279,7 +271,7 @@ class ResumeRequest(CamelModel):
 
 class TickResponse(CamelModel):
     pat_id: str
-    status: Literal["completed", "awaiting_confirmation", "closed"]
+    status: Literal["completed", "awaiting_confirmation", "closed", "failed"]
     message: str
     assessment: HealthAssessment | None = None
     intervention: InterventionRecord | None = None

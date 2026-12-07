@@ -12,3 +12,9 @@ wheels/
 # Secrets: never commit a .env file if one is ever created
 .env
 
+
+# Application logs
+logs/
+
+# macOS
+.DS_Store

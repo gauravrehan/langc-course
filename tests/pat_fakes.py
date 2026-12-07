@@ -9,7 +9,7 @@ from typing import Any, Callable
 # Keep any configured MongoDB out of the tests.
 os.environ["MONGODB_URI"] = ""
 
-from langchain_core.messages import AIMessage  # noqa: E402
+from langchain_core.messages import AIMessage, ToolMessage  # noqa: E402
 
 from pat import llm as pat_llm  # noqa: E402
 from pat.config import load_config  # noqa: E402
@@ -20,6 +20,8 @@ from pat.repository import InMemoryPatRepository  # noqa: E402
 from pat.runtime import PatContext  # noqa: E402
 
 pat_llm.logger.setLevel(logging.WARNING)
+# Keep expected warnings out of test output; assertLogs still captures them.
+logging.getLogger().addHandler(logging.NullHandler())
 
 # Tuesday 10:00 in New York, inside approver coverage for AMER.
 NOW = datetime(2026, 11, 24, 15, 0, tzinfo=UTC)
@@ -49,7 +51,19 @@ def make_context(extra_in_flight: int = 9) -> tuple[PatContext, dict[str, Any]]:
 
 
 def human_json(messages: list[tuple[str, str]]) -> dict[str, Any]:
-    return json.loads(messages[-1][1])
+    """The facts JSON sent to the LLM (retries append a feedback message after it)."""
+    for _role, content in reversed(messages):
+        try:
+            return json.loads(content)
+        except (TypeError, ValueError):
+            continue
+    raise ValueError("No JSON message found")
+
+
+def feedback(messages: list[tuple[str, str]]) -> str | None:
+    """The retry feedback appended by llm_service.call_with_retries, if any."""
+    last = messages[-1][1]
+    return last if isinstance(last, str) and last.startswith("Your previous answer was rejected") else None
 
 
 class _Structured:
@@ -75,13 +89,17 @@ class _ToolModel:
     def __init__(self, fake: "FakeLLM") -> None:
         self.fake = fake
 
-    def invoke(self, _messages: list[Any]) -> AIMessage:
-        if not self.fake.tool_script:
-            return AIMessage(content="No further notes.")
-        step = self.fake.tool_script.pop(0)
-        if isinstance(step, Exception):
-            raise step
-        return step
+    def invoke(self, messages: list[Any]) -> AIMessage:
+        self.fake.calls.append("bind_tools")
+        if self.fake.tool_script:
+            step = self.fake.tool_script.pop(0)
+            if isinstance(step, Exception):
+                raise step
+            return step
+        # Default behaviour: call one tool, then answer with notes.
+        if messages and isinstance(messages[-1], ToolMessage):
+            return AIMessage(content="Checked the gate status.")
+        return tool_calls("get_gate_status")
 
 
 class FakeLLM:
@@ -120,10 +138,9 @@ def default_tool_script() -> list:
 
 
 def _signals(_schema: type, messages: list[tuple[str, str]]) -> dict[str, Any]:
-    text = messages[-1][1]
+    text = messages[1][1]
     securities = [name for name in ("Contoso Bank", "Northwind Energy") if name in text]
-    # "Initech" never appears in the request text, so validation must drop it.
-    return {"securities": securities + ["Initech"], "sovereign_entities": [], "sensitive_topics": []}
+    return {"securities": securities, "sovereign_entities": [], "sensitive_topics": []}
 
 
 def _risk_ranking(_schema: type, messages: list[tuple[str, str]]) -> dict[str, Any]:
@@ -169,7 +186,7 @@ def _draft(_schema: type, messages: list[tuple[str, str]]) -> dict[str, Any]:
 
 
 def _escalation_reply(_schema: type, messages: list[tuple[str, str]]) -> dict[str, Any]:
-    text = messages[-1][1].casefold()
+    text = messages[1][1].casefold()
     if text.startswith("yes"):
         return {"decision": "confirmed"}
     if text.startswith("no"):

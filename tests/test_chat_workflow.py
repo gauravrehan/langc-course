@@ -23,6 +23,9 @@ else:
 from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
 from langgraph.types import Command  # noqa: E402
 
+# Keep expected warnings out of test output; assertLogs still captures them.
+logging.getLogger().addHandler(logging.NullHandler())
+
 _REAL_BUILD_TOOL_SELECTOR = chat_graph._build_tool_selector
 
 

@@ -15,9 +15,28 @@ from pymongo import MongoClient
 from pydantic import BaseModel, Field, create_model
 from typing_extensions import TypedDict
 
+from llm_service import call_with_retries, chat_model_kwargs, ensure_llm_available
+
+CHAT_LLM_PROVIDER = "ollama"
+CHAT_LLM_MODEL = "llama3.2:latest"
+
 llm = init_chat_model(
-    "llama3.2:latest", model_provider="ollama", temperature=0
+    CHAT_LLM_MODEL,
+    model_provider=CHAT_LLM_PROVIDER,
+    temperature=0,
+    **chat_model_kwargs(CHAT_LLM_PROVIDER),
 )
+
+
+def ensure_chat_llm_available() -> None:
+    """Fail fast (LLMUnavailableError) before starting a chat turn."""
+    ensure_llm_available(CHAT_LLM_PROVIDER, CHAT_LLM_MODEL)
+
+
+def _structured_answer_problems(result: Any) -> list[str]:
+    if isinstance(result, (BaseModel, dict)):
+        return []
+    return ["no answer in the required JSON format"]
 
 # Below this self-reported confidence the user is asked to confirm the action
 # before any parameters are collected.
@@ -54,14 +73,6 @@ confirmation_classifier = llm.with_structured_output(
 )
 TOOLS_CONFIG_PATH = Path(__file__).with_name("tools_config.json")
 logger = logging.getLogger(__name__)
-if not logger.handlers:
-    log_handler = logging.StreamHandler()
-    log_handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-    )
-    logger.addHandler(log_handler)
-logger.setLevel(logging.INFO)
-logger.propagate = False
 
 
 def load_tools_config() -> dict[str, Any]:
@@ -142,7 +153,7 @@ def _log_llm_request(phase: str, messages: list[tuple[str, Any]]) -> None:
         {"role": role, "content": content}
         for role, content in messages
     ]
-    logger.info(
+    logger.debug(
         "LLM request [%s]: %s",
         phase,
         json.dumps(request, ensure_ascii=False, default=str),
@@ -156,7 +167,7 @@ def _log_llm_response(phase: str, response: Any) -> None:
         response_data = response.content
     else:
         response_data = response
-    logger.info(
+    logger.debug(
         "LLM response [%s]: %s",
         phase,
         json.dumps(response_data, ensure_ascii=False, default=str),
@@ -251,25 +262,13 @@ def identify_tool(state: ChatState) -> dict[str, Any]:
         ),
     ]
     _log_llm_request("tool_selection", prompt)
-    try:
-        selector = _build_tool_selector(
-            [tool["toolName"] for tool in available_tools]
-        )
-        selection = selector.invoke(prompt)
-    except Exception:
-        logger.exception(
-            "Tool selection failed for screen %r", state["screen_name"]
-        )
-        return {
-            "tool": None,
-            "next_step": "unsupported",
-            "status": "tool_unavailable",
-            "message": (
-                "I couldn't reach the language model to identify the requested "
-                "action. Please try again."
-            ),
-            "available_tools": available_tools,
-        }
+    # No fallback: LLM errors propagate (LLMUnavailableError -> 503, LLMOutputError -> 502).
+    selector = _build_tool_selector(
+        [tool["toolName"] for tool in available_tools]
+    )
+    selection = call_with_retries(
+        selector.invoke, prompt, "chat.identify_tool", _structured_answer_problems
+    )
     _log_llm_response("tool_selection", selection)
 
     if isinstance(selection, BaseModel):
@@ -390,17 +389,13 @@ def _invoke_extraction(
     schema: type[BaseModel],
     prompt: list[tuple[str, str]],
     parameter_names: list[str],
-) -> dict[str, Any] | None:
-    """Run structured extraction. Returns None when the LLM call fails."""
+) -> dict[str, Any]:
+    """Run structured extraction. LLM errors propagate; there is no fallback."""
     model = llm.with_structured_output(schema, method="json_schema")
     _log_llm_request("parameter_extraction", prompt)
-    try:
-        result = model.invoke(prompt)
-    except Exception:
-        logger.exception(
-            "LLM request failed while extracting parameters: %s", parameter_names
-        )
-        return None
+    result = call_with_retries(
+        model.invoke, prompt, "chat.parameter_extraction", _structured_answer_problems
+    )
     _log_llm_response("parameter_extraction", result)
     extracted = result.model_dump() if isinstance(result, BaseModel) else result
     return extracted if isinstance(extracted, dict) else {}
@@ -572,7 +567,7 @@ def _interpret_parameter_reply(
     asked: list[str],
     collected: dict[str, Any],
     reply_evidence: str,
-) -> tuple[ReplyIntent | None, dict[str, Any]]:
+) -> tuple[ReplyIntent, dict[str, Any]]:
     """Classify a follow-up reply and extract any new or corrected values.
 
     All required parameters are extracted, not only the missing ones, so the
@@ -633,8 +628,6 @@ def _interpret_parameter_reply(
     extracted = _invoke_extraction(
         schema, prompt, [parameter["name"] for parameter in parameters]
     )
-    if extracted is None:
-        return None, {}
     intent = extracted.get("replyIntent")
     if intent not in {"answer", "cancel", "change_request"}:
         intent = "answer"
@@ -662,6 +655,11 @@ def decide_next_step(state: ChatState) -> dict[str, Any]:
             state.get("parameters") or {},
         )
     ]
+    logger.info(
+        "Next step for %s: %s",
+        state.get("tool"),
+        f"ask for missing {missing}" if missing else "ask for confirmation",
+    )
     return {
         "next_step": (
             "ask_for_missing_parameters" if missing else "ask_for_confirmation"
@@ -692,12 +690,9 @@ def route_after_next_step(
 
 
 def unsupported(state: ChatState) -> dict[str, Any]:
+    logger.info("Request not supported on screen %r", state.get("screen_name"))
     return {
-        "status": (
-            "tool_unavailable"
-            if state.get("status") == "tool_unavailable"
-            else "unsupported"
-        ),
+        "status": "unsupported",
         "message": state["message"],
         "available_tools": state.get("available_tools", []),
     }
@@ -746,6 +741,10 @@ def collect_missing_parameters(state: ChatState) -> dict[str, Any]:
         parameters,
         _reply_evidence(answer),
     )
+    logger.info(
+        "Parameter reply for %s: intent=%s, new or changed values for %s",
+        state.get("tool"), intent, sorted(updates) or "none",
+    )
     if intent == "cancel":
         return {"reply_intent": "cancel"}
     if intent == "change_request" and reply:
@@ -771,11 +770,7 @@ def collect_missing_parameters(state: ChatState) -> dict[str, Any]:
         }
 
     failures = state.get("failed_parameter_replies", 0) + 1
-    feedback = (
-        "I couldn't reach the language model to read your reply. "
-        if intent is None
-        else "I couldn't read a valid value for that field. "
-    )
+    feedback = "I couldn't read a valid value for that field. "
     return {
         "reply_intent": "answer",
         "parameters": parameters,
@@ -844,16 +839,18 @@ def classify_confirmation(state: ChatState) -> dict[str, Any]:
         ),
     ]
     _log_llm_request("confirmation_classification", prompt)
-    try:
-        interpretation = confirmation_classifier.invoke(prompt)
-    except Exception:
-        logger.exception(
-            "LLM request failed while classifying confirmation for tool %r",
-            state.get("tool"),
+    interpretation = call_with_retries(
+        confirmation_classifier.invoke,
+        prompt,
+        "chat.confirmation_classification",
+        _structured_answer_problems,
+    )
+    _log_llm_response("confirmation_classification", interpretation)
+    if isinstance(interpretation, BaseModel):
+        logger.info(
+            "Confirmation reply for %s classified as %s (confidence %.2f)",
+            state.get("tool"), interpretation.decision, interpretation.confidence,
         )
-        interpretation = None
-    else:
-        _log_llm_response("confirmation_classification", interpretation)
 
     if (
         isinstance(interpretation, ConfirmationInterpretation)
@@ -899,6 +896,11 @@ def route_after_confirmation(
 
 
 def prepare_command(state: ChatState) -> dict[str, Any]:
+    logger.info(
+        "Command ready: %s with parameters %s",
+        state["tool"], sorted((state.get("parameters") or {}).keys()),
+    )
+    logger.debug("Command parameter values: %s", state.get("parameters"))
     return {
         "status": "ready_to_execute",
         "message": "Confirmed. Run the requested action in the web application.",
@@ -912,6 +914,7 @@ def prepare_command(state: ChatState) -> dict[str, Any]:
 
 def cancel_action(state: ChatState) -> dict[str, str | None]:
     action = (state.get("tool_config") or {}).get("displayName", "The action")
+    logger.info("Action %s cancelled by the user", state.get("tool"))
     return {
         "status": "cancelled",
         "message": f"{action} cancelled. No action was issued.",
@@ -921,6 +924,10 @@ def cancel_action(state: ChatState) -> dict[str, str | None]:
 
 def give_up(state: ChatState) -> dict[str, str | None]:
     action = (state.get("tool_config") or {}).get("displayName", "the action")
+    logger.warning(
+        "Giving up on %s after %d unusable replies / %d unclear confirmations",
+        state.get("tool"), state.get("failed_parameter_replies", 0), state.get("unclear_confirmations", 0),
+    )
     return {
         "status": "cancelled",
         "message": (
@@ -1001,11 +1008,10 @@ if mongodb_uri:
         db_name=os.getenv("MONGODB_DATABASE", "langgraph_chat"),
     )
     atexit.register(mongo_client.close)
+    CHECKPOINTER_KIND = "MongoDB"
 else:
-    logging.warning(
-        "MONGODB_URI is not configured; using an in-memory LangGraph checkpointer."
-    )
     checkpointer = InMemorySaver()
+    CHECKPOINTER_KIND = "in-memory (lost on restart)"
 
 chat_graph = builder.compile(checkpointer=checkpointer)
 

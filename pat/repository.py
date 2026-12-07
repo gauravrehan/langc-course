@@ -11,7 +11,7 @@ from typing import Any
 
 from pat.models import GateEvent, InterventionRecord, Pat, PatStatus
 
-logger = logging.getLogger("pat")
+logger = logging.getLogger(__name__)
 
 HISTORY = "pat_history"
 REQUESTS = "pat_requests"
@@ -169,7 +169,7 @@ def build_repository() -> PatRepository:
     """MongoDB repository when MONGODB_URI is set, otherwise in memory."""
     uri = os.getenv("MONGODB_URI")
     if not uri:
-        logger.warning("MONGODB_URI is not configured; PAT data is kept in memory.")
+        logger.info("No MongoDB connection string; PAT data is kept in memory (lost on restart).")
         return InMemoryPatRepository()
     from pymongo import MongoClient
 
@@ -178,5 +178,6 @@ def build_repository() -> PatRepository:
         tz_aware=True,
         serverSelectionTimeoutMS=int(os.getenv("MONGODB_TIMEOUT_MS", "5000")),
     )
-    database = client[os.getenv("MONGODB_DATABASE", "langgraph_chat")]
-    return MongoPatRepository(database)
+    name = os.getenv("MONGODB_DATABASE", "langgraph_chat")
+    logger.info("PAT data is stored in MongoDB database %r", name)
+    return MongoPatRepository(client[name])

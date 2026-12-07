@@ -8,10 +8,13 @@
 
 One LangGraph thread per PAT (thread_id "pat:<id>"); each monitoring pass is
 a new run on that thread. LLM nodes reason and write; code computes the facts,
-applies policy and can override the LLM.
+applies policy and can override the LLM. There are no fallbacks: an
+unreachable LLM or an answer that keeps failing its checks fails the run.
 """
 
 import json
+import logging
+import time
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
@@ -36,9 +39,10 @@ from pat.models import (
 )
 from pat.predict import current_loads
 from pat.runtime import PatContext
-from pat.tools import TOOL_FUNCTIONS, ToolContext, build_tools, run_all_tools, run_tool
+from pat.tools import TOOL_FUNCTIONS, ToolContext, build_tools, run_tool
+from llm_service import MAX_RETRIES, LLMOutputError, LLMUnavailableError, is_unavailable_error
 
-logger = pat_llm.logger
+logger = logging.getLogger(__name__)
 
 SEVERITY = {"on_track": 0, "at_risk": 1, "critical": 2}
 
@@ -52,7 +56,6 @@ class MonitorState(TypedDict, total=False):
     tool_results: dict[str, Any]
     tool_calls: list[str]
     agent_notes: str
-    reasoning_mode: str
     assessment: dict[str, Any]
     proposed: dict[str, Any]
     decision: dict[str, Any]
@@ -135,13 +138,12 @@ def _allowed_gates(state: MonitorState) -> set[str]:
     return {gate["gate"] for gate in state["facts"]["gateStatus"]["gates"]}
 
 
-def _grounded(text: str, state: MonitorState, *extra: Any) -> bool:
+def _text_problems(text: str, state: MonitorState, *extra: Any) -> list[str]:
+    """Problems with LLM text: numbers or gates not in the facts, or a wrong 'hours left'."""
     allowed = allowed_numbers(_evidence(state), *extra)
     problems = grounding_problems(text, allowed, _allowed_gates(state))
     problems += time_left_problems(text, state["facts"]["prediction"]["hoursToEvent"])
-    if problems:
-        logger.info("Rejected LLM text for %s: %s", state["pat_id"], "; ".join(problems))
-    return not problems
+    return problems
 
 
 def _computed_health(facts: dict[str, Any], config: dict[str, Any]) -> str:
@@ -167,8 +169,10 @@ def load_state(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str, A
     as_of = _as_of(state)
     pat = repo.get_pat(state["pat_id"])
     if pat is None:
+        logger.warning("Tick for unknown PAT %s", state["pat_id"])
         return {"closed": True, "message": f"PAT {state['pat_id']} was not found."}
     if pat.status != "in_progress":
+        logger.info("PAT %s is already %s; nothing to monitor", pat.id, pat.status)
         return {"closed": True, "message": f"PAT {pat.id} is already {pat.status}; monitoring has stopped."}
     if as_of >= pat.event_time:
         pending = pat.pending_gate()
@@ -179,6 +183,10 @@ def load_state(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str, A
             pat_id=pat.id, type="terminated", gate=pending.gate if pending else None,
             timestamp=pat.event_time, note="Approval not received before the event.",
         ))
+        logger.warning(
+            "PAT %s terminated: event time %s passed with gate %s still pending",
+            pat.id, pat.event_time.isoformat(), pending.gate if pending else None,
+        )
         return {
             "closed": True,
             "message": f"PAT {pat.id} was terminated: approval was not received before the event.",
@@ -206,6 +214,13 @@ def load_state(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str, A
         "coverage": coverage,
         "reminders": reminders,
     }
+    logger.info(
+        "Tick %s as of %s: blocking gate %s, %.1f h to event, %d%% on-time probability, "
+        "group covered now=%s, reminders=%d",
+        pat.id, as_of.isoformat(timespec="minutes"), gate_status["blockingGate"],
+        prediction["hoursToEvent"], prediction["probabilityOnTimePct"],
+        coverage.get("coveredNow"), reminders["reminderCount"],
+    )
     return {"closed": False, "facts": facts}
 
 
@@ -250,7 +265,10 @@ AGENT_SYSTEM_PROMPT = (
 
 
 def agent_reason(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str, Any]:
-    """ReAct loop: the LLM chooses which tools to call. Falls back to running all tools."""
+    """ReAct loop: the LLM chooses which tools to call. It must call at least one tool.
+
+    No fallback: if the LLM keeps answering without valid tool calls, the request fails.
+    """
     ctx = _tool_context(state, runtime)
     max_steps = load_config()["agent"]["maxToolSteps"]
     facts = state["facts"]
@@ -262,68 +280,59 @@ def agent_reason(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str,
             f"Blocking gate: {facts['gateStatus']['blockingGate']}."
         ),
     ]
+    model = pat_llm.bind_tools(build_tools(ctx))
+    started = time.perf_counter()
     tool_results: dict[str, Any] = {}
     calls: list[str] = []
     notes = ""
-    try:
-        model = pat_llm.bind_tools(build_tools(ctx))
-        for _ in range(max_steps):
+    retries = 0
+    steps = 0
+    while steps < max_steps:
+        try:
             reply = model.invoke(messages)
-            messages.append(reply)
-            tool_calls = getattr(reply, "tool_calls", None) or []
-            if not tool_calls:
+        except Exception as error:  # noqa: BLE001 - classified below
+            if is_unavailable_error(error):
+                raise LLMUnavailableError(f"LLM unavailable during monitor.agent_reason: {error}") from error
+            problem = f"the tool call could not be read ({type(error).__name__}: {error})"
+            if retries >= MAX_RETRIES:
+                raise LLMOutputError("monitor.agent_reason", [problem]) from error
+            retries += 1
+            logger.warning("Agent answer rejected for %s: %s", state["pat_id"], problem)
+            messages.append(HumanMessage(f"Your previous answer was rejected because {problem}. Call a tool again."))
+            continue
+        messages.append(reply)
+        tool_calls = getattr(reply, "tool_calls", None) or []
+        if not tool_calls:
+            if calls:
                 notes = reply.content if isinstance(reply.content, str) else json.dumps(reply.content)
                 break
-            for call in tool_calls:
-                name = call.get("name")
-                if name in TOOL_FUNCTIONS:
-                    result = run_tool(name, ctx)
-                    tool_results[name] = result
-                    calls.append(name)
-                    content = json.dumps(result, default=str)
-                else:
-                    content = json.dumps({"error": f"Unknown tool {name}"})
-                messages.append(ToolMessage(content=content, tool_call_id=call.get("id") or name))
-    except Exception as error:  # noqa: BLE001 - any tool-calling failure means fall back
-        logger.warning("Agent tool loop failed for %s: %s", state["pat_id"], error)
-        calls = []
-
+            if retries >= MAX_RETRIES:
+                raise LLMOutputError("monitor.agent_reason", ["the agent answered without calling any tool"])
+            retries += 1
+            logger.warning("Agent for %s answered without calling a tool; asking again", state["pat_id"])
+            messages.append(HumanMessage(
+                "You have not called any tool yet. Call at least one tool to check this PAT before answering."
+            ))
+            continue
+        steps += 1
+        for call in tool_calls:
+            name = call.get("name")
+            if name in TOOL_FUNCTIONS:
+                result = run_tool(name, ctx)
+                tool_results[name] = result
+                calls.append(name)
+                content = json.dumps(result, default=str)
+            else:
+                content = json.dumps({"error": f"Unknown tool {name}. Use one of: {', '.join(TOOL_FUNCTIONS)}"})
+            messages.append(ToolMessage(content=content, tool_call_id=call.get("id") or str(name)))
     if not calls:
-        logger.info("Agent for %s fell back to running all tools", state["pat_id"])
-        return {
-            "tool_results": run_all_tools(ctx),
-            "tool_calls": [],
-            "agent_notes": "",
-            "reasoning_mode": "fallback",
-        }
-    logger.info("Agent for %s called tools: %s", state["pat_id"], calls)
-    return {
-        "tool_results": tool_results,
-        "tool_calls": calls,
-        "agent_notes": notes[:1500],
-        "reasoning_mode": "tools",
-    }
-
-
-def _template_explanation(state: MonitorState, health: str) -> str:
-    config = load_config()
-    facts = state["facts"]
-    blocking = facts["gateStatus"]["blockingGate"]
-    prediction = facts["prediction"]
-    parts = [
-        f"The event starts in {prediction['hoursToEvent']} hours and {prediction['probabilityOnTimePct']}% "
-        f"of simulated journeys finish in time."
-    ]
-    if blocking:
-        name = gate_display_name(blocking, config)
-        pending = next((gate.get("hoursPending") for gate in facts["gateStatus"]["gates"] if gate["gate"] == blocking), None)
-        parts.append(f"{name} review is pending" + (f" for {pending} hours." if pending is not None else "."))
-        coverage = facts.get("coverage") or {}
-        if coverage and not coverage.get("coveredNow"):
-            parts.append(f"The {name} group is outside working hours until {coverage['nextCoverageStart']}.")
-    if health == "on_track":
-        parts.append("The PAT is progressing normally.")
-    return " ".join(parts)
+        raise LLMOutputError("monitor.agent_reason", ["the agent made no valid tool calls"])
+    logger.info(
+        "Agent for %s called tools %s in %.1fs (%d LLM turns, %d nudges)",
+        state["pat_id"], calls, time.perf_counter() - started, steps + 1, retries,
+    )
+    logger.debug("Agent notes for %s: %s", state["pat_id"], notes)
+    return {"tool_results": tool_results, "tool_calls": calls, "agent_notes": notes[:1500]}
 
 
 def assess_health(state: MonitorState) -> dict[str, Any]:
@@ -331,6 +340,13 @@ def assess_health(state: MonitorState) -> dict[str, Any]:
     config = load_config()
     facts = state["facts"]
     computed = _computed_health(facts, config)
+
+    def check(result: HealthJudgement) -> list[str]:
+        explanation = result.explanation.strip()
+        if not explanation:
+            return ["the explanation is empty"]
+        return _text_problems(explanation, state)
+
     result = pat_llm.invoke_structured(
         HealthJudgement,
         [
@@ -350,39 +366,27 @@ def assess_health(state: MonitorState) -> dict[str, Any]:
             ),
         ],
         "monitor.assess_health",
+        check,
     )
-    llm_health = result.health if result else None
-    # The LLM may be one level more cautious than the statistics, never less.
-    if llm_health is not None and 0 <= SEVERITY[llm_health] - SEVERITY[computed] <= 1:
-        health = llm_health
-    else:
-        health = computed
-    explanation = result.explanation.strip() if result else ""
-    source = "llm"
-    if not explanation or not _grounded(explanation, state):
-        explanation = _template_explanation(state, health)
-        source = "template"
+    # Policy, not a fallback: the LLM may be one level more cautious than the statistics, never less.
+    llm_health = result.health
+    health = llm_health if 0 <= SEVERITY[llm_health] - SEVERITY[computed] <= 1 else computed
     assessment = HealthAssessment(
         health=health,
         computed_health=computed,
         llm_health=llm_health,
-        overridden=llm_health is not None and llm_health != health,
+        overridden=llm_health != health,
         termination_risk_pct=facts["prediction"]["terminationRiskPct"],
         blocking_gate=facts["gateStatus"]["blockingGate"],
         time_remaining_hours=facts["prediction"]["hoursToEvent"],
-        explanation=explanation,
-        explanation_source=source,
+        explanation=result.explanation.strip(),
+    )
+    logger.info(
+        "Health for %s: %s (statistics: %s, LLM: %s%s); termination risk %d%%",
+        state["pat_id"], health, computed, llm_health,
+        ", LLM overridden by policy" if assessment.overridden else "", assessment.termination_risk_pct,
     )
     return {"assessment": assessment.model_dump(mode="json")}
-
-
-def _default_intervention(health: str, interventions: dict[str, Any]) -> tuple[str, str]:
-    escalated = any(item["action"] == "escalate_to_backup" for item in interventions.get("recent", []))
-    if health == "on_track":
-        return "none", "low"
-    if health == "at_risk":
-        return "notify_submitter", "medium"
-    return ("nudge_approval_group" if escalated else "escalate_to_backup"), "high"
 
 
 def choose_intervention(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str, Any]:
@@ -392,6 +396,13 @@ def choose_intervention(state: MonitorState, runtime: Runtime[PatContext]) -> di
     history = state.get("tool_results", {}).get("get_intervention_history") or run_tool(
         "get_intervention_history", _tool_context(state, runtime)
     )
+
+    def check(result: BaseModel) -> list[str]:
+        reason = result.reason.strip()
+        if not reason:
+            return ["the reason is empty"]
+        return _text_problems(reason, state, assessment, history)
+
     result = pat_llm.invoke_structured(
         _intervention_schema([action["id"] for action in actions]),
         [
@@ -412,15 +423,13 @@ def choose_intervention(state: MonitorState, runtime: Runtime[PatContext]) -> di
             ),
         ],
         "monitor.choose_intervention",
+        check,
     )
-    if result:
-        action, urgency, reason = result.action, result.urgency, result.reason.strip()
-        if not reason or not _grounded(reason, state, assessment, history):
-            reason = f"Chosen for a PAT that is {assessment['health'].replace('_', ' ')}."
-    else:
-        action, urgency = _default_intervention(assessment["health"], history)
-        reason = f"Default policy for a PAT that is {assessment['health'].replace('_', ' ')}."
-    return {"proposed": {"action": action, "urgency": urgency, "reason": reason}}
+    logger.info(
+        "LLM proposed %s (urgency %s) for %s: %s",
+        result.action, result.urgency, state["pat_id"], result.reason.strip(),
+    )
+    return {"proposed": {"action": result.action, "urgency": result.urgency, "reason": result.reason.strip()}}
 
 
 def policy_check(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str, Any]:
@@ -473,6 +482,12 @@ def policy_check(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str,
                 action, outcome = "none", "suppressed"
 
     needs_confirmation = outcome == "pending" and bool(monitor_action(action, config).get("requiresConfirmation"))
+    logger.info(
+        "Policy for %s: proposed %s -> %s (outcome %s, urgency %s%s)%s",
+        state["pat_id"], proposed["action"], action, outcome, urgency,
+        ", needs human confirmation" if needs_confirmation else "",
+        "; " + " ".join(notes) if notes else "",
+    )
     return {
         "decision": {
             "action": action,
@@ -527,7 +542,7 @@ def classify_escalation_reply(state: MonitorState) -> dict[str, Any]:
         ],
         "monitor.classify_escalation_reply",
     )
-    decision = result.decision if result else "unclear"
+    decision = result.decision
     update: dict[str, Any] = {}
     if decision == "unclear":
         update["unclear_count"] = state.get("unclear_count", 0) + 1
@@ -539,6 +554,10 @@ def classify_escalation_reply(state: MonitorState) -> dict[str, Any]:
             "outcome": "cancelled",
             "policy_notes": state["decision"]["policy_notes"] + ["Escalation was not confirmed."],
         }
+    logger.info(
+        "Escalation reply for %s classified as %s (LLM said %s, unclear replies so far %d)",
+        state["pat_id"], decision, result.decision, update.get("unclear_count", state.get("unclear_count", 0)),
+    )
     update["confirmation_reply"] = decision
     return update
 
@@ -561,31 +580,6 @@ def _recipient(action: str, gate: str | None, submitter: str, config: dict[str, 
     return "submitter", submitter
 
 
-def _template_message(state: MonitorState) -> DraftMessage:
-    config = load_config()
-    assessment = state["assessment"]
-    gate = assessment["blocking_gate"]
-    name = gate_display_name(gate, config) if gate else "approval"
-    title = {
-        "critical": "Action required: PAT at risk of termination",
-        "at_risk": "PAT at risk: approval may be late",
-    }.get(assessment["health"], "PAT update")
-    steps = []
-    if gate:
-        steps.append(f"Contact {config['gates'][gate]['group']} for approval now.")
-        steps.append(f"If not approved soon, escalate via {config['gates'][gate]['backup']}.")
-    steps.append("Monitor the PAT and follow up within the next hour.")
-    return DraftMessage(
-        title=title,
-        body=f"{assessment['explanation']} {name} review is the blocker.",
-        next_steps=steps,
-        approval_group_note=(
-            f"PAT {state['pat_id']} is waiting on {name} review and the event is close; please review it as a priority."
-            if gate else None
-        ),
-    )
-
-
 def draft_message(state: MonitorState) -> dict[str, Any]:
     config = load_config()
     decision = state["decision"]
@@ -593,7 +587,14 @@ def draft_message(state: MonitorState) -> dict[str, Any]:
     audience, recipient = _recipient(
         decision["action"], assessment["blocking_gate"], state["facts"]["pat"]["submitter"], config
     )
-    result = pat_llm.invoke_structured(
+
+    def check(result: DraftMessage) -> list[str]:
+        if not result.title.strip() or not result.body.strip():
+            return ["the title and body must not be empty"]
+        text = " ".join([result.title, result.body, *result.next_steps, result.approval_group_note or ""])
+        return _text_problems(text, state, assessment)
+
+    draft = pat_llm.invoke_structured(
         DraftMessage,
         [
             (
@@ -612,16 +613,8 @@ def draft_message(state: MonitorState) -> dict[str, Any]:
             ),
         ],
         "monitor.draft_message",
+        check,
     )
-    source = "llm"
-    if result is None:
-        draft, source = _template_message(state), "template"
-    else:
-        text = " ".join([result.title, result.body, *result.next_steps, result.approval_group_note or ""])
-        if not result.title.strip() or not result.body.strip() or not _grounded(text, state, assessment):
-            draft, source = _template_message(state), "template"
-        else:
-            draft = result
     notification = Notification(
         pat_id=state["pat_id"],
         audience=audience,
@@ -637,7 +630,6 @@ def draft_message(state: MonitorState) -> dict[str, Any]:
         recommended_steps=draft.next_steps[:3],
         reminder_count=state["facts"]["reminders"]["reminderCount"],
         links={"pat": f"/pat/{state['pat_id']}/health"},
-        source=source,
     )
     return {"notification": notification.model_dump(mode="json")}
 
@@ -656,7 +648,6 @@ def record(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str, Any]:
         pat_id=state["pat_id"],
         created_at=datetime.now(UTC),
         as_of=as_of,
-        reasoning_mode=state.get("reasoning_mode", "fallback"),
         tool_calls=state.get("tool_calls", []),
         agent_notes=state.get("agent_notes", ""),
         assessment=HealthAssessment.model_validate(state["assessment"]),
@@ -681,6 +672,7 @@ def record(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str, Any]:
         message = f"PAT {record_.pat_id} is {health}; {'; '.join(record_.policy_notes)}"
     else:
         message = f"PAT {record_.pat_id} is {health}; no action needed."
+    logger.info("Recorded intervention %s: %s", record_.id, message)
     return {"intervention": record_.model_dump(mode="json"), "message": message}
 
 
@@ -733,7 +725,6 @@ def start_tick(graph: Any, context: PatContext, pat_id: str, as_of: datetime | N
             "tool_results": {},
             "tool_calls": [],
             "agent_notes": "",
-            "reasoning_mode": "fallback",
             "assessment": {},
             "proposed": {},
             "decision": {},

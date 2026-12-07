@@ -138,6 +138,3 @@ def run_tool(name: str, ctx: ToolContext) -> dict[str, Any]:
     function, _ = TOOL_FUNCTIONS[name]
     return function(ctx)
 
-
-def run_all_tools(ctx: ToolContext) -> dict[str, Any]:
-    return {name: run_tool(name, ctx) for name in TOOL_FUNCTIONS}

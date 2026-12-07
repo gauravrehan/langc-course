@@ -21,6 +21,12 @@ Changes from the original plan, found while building:
 - Extra guardrails: a critical PAT always notifies at least the submitter, urgency has a floor by health, and any "N hours left" phrase must match the real time left.
 - The agent's facts start with plain-English key facts, because the small local model confused "hours pending" with "hours left".
 - Endpoints added: `GET /pat` (list) and `GET /pat/{id}/coverage`.
+- **No fallbacks (2026-12):** at the user's request, every template, default and "run all tools" fallback was removed, in the PAT graphs and the chat graph.
+  - An unreachable LLM, a missing model or a timeout fails fast with 503, checked before any work starts.
+  - An answer that fails its checks is retried with feedback twice, then fails with 502 naming the step.
+  - `GET /health` reports the LLM and MongoDB.
+  - The `validate_signals` and `validate_output` nodes were folded into the LLM nodes' retry checks.
+  - Sections 6–7, 9 and 12 below describe the original fallback design; `docs/pat_workflows.md` shows the current graphs.
 
 ## 1. Goal and scope
 

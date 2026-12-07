@@ -3,15 +3,21 @@
     uv run python run.py                 # asks for the MongoDB connection string (hidden)
     uv run python run.py --in-memory     # no MongoDB, no question
     uv run python run.py --reload --port 8001
+    uv run python run.py --log-level DEBUG   # also log full LLM prompts and answers
 
 If MONGODB_URI is already set in the environment, it is used without asking.
 """
 
 import argparse
+import logging
+import os
 
 import uvicorn
 
+from logging_config import build_config, setup_logging
 from startup import add_arguments, configure
+
+logger = logging.getLogger("run")
 
 
 def main() -> None:
@@ -23,9 +29,21 @@ def main() -> None:
     args = parser.parse_args()
 
     storage = configure(args)
-    print(f"Storage: {'MongoDB' if storage == 'mongodb' else 'in memory (lost on restart)'}")
-    # The reloader's worker processes inherit these environment variables.
-    uvicorn.run("chat:app", host=args.host, port=args.port, reload=args.reload)
+    log_settings = setup_logging()
+    logger.info(
+        "Starting API on http://%s:%d (reload=%s); storage=%s; database=%s; "
+        "PAT LLM=%s/%s; logs: level=%s file=%s format=%s",
+        args.host, args.port, args.reload,
+        "MongoDB" if storage == "mongodb" else "in memory (lost on restart)",
+        os.getenv("MONGODB_DATABASE", "langgraph_chat") if storage == "mongodb" else "-",
+        os.getenv("PAT_LLM_PROVIDER", "ollama"), os.getenv("PAT_LLM_MODEL", "llama3.2:latest"),
+        log_settings["level"], log_settings["file"], log_settings["format"],
+    )
+    # The reloader's worker processes inherit these environment variables, and
+    # uvicorn applies the same logging configuration in each of them.
+    uvicorn.run(
+        "chat:app", host=args.host, port=args.port, reload=args.reload, log_config=build_config()
+    )
 
 
 if __name__ == "__main__":
