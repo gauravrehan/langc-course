@@ -157,7 +157,7 @@ Everything else is a command-line option of `run.py`:
 | `--llm-provider` | `LLM_PROVIDER` | `ollama` | LLM provider for **both** chat and PAT. Any provider supported by LangChain's `init_chat_model` |
 | `--llm-model` | `LLM_MODEL` | `qwen2.5:1.5b` | Model for **both** chat and PAT. For Ollama, `ollama pull` it first |
 | `--host`, `--port`, `--reload` | | `127.0.0.1`, `8000`, off | Server address; restart on code changes |
-| `--log-level` | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. `DEBUG` adds full LLM prompts and answers |
+| `--log-level` | `LOG_LEVEL` | `INFO` | `INFO` (everything, including full LLM prompts and answers), `WARNING` or `ERROR` (problems only) |
 | `--log-file`, `--no-log-file` | `LOG_FILE` | `logs/app.log` | Log file (rotates at 5 MB, keeps 5 files); `--no-log-file` logs to the console only |
 | `--log-format` | `LOG_FORMAT` | `text` | `text` or `json` (one JSON object per line) |
 | | `LLM_TIMEOUT_S` | `120` | Seconds to wait for one LLM answer before failing with 503 |
@@ -253,16 +253,18 @@ Select-String d60803f467ba logs\app.log                 # Windows PowerShell
 
 You can also send your own `X-Request-ID` header (for example from Postman) to tag a request.
 
-**What each level shows:**
+**What's logged:** everything is logged at INFO, so the default level shows it all:
 
-| Level | Shows |
-|---|---|
-| `INFO` (default) | Startup settings (never the MongoDB connection string), every request with status and duration, PAT service start-up, each agent step's facts and decisions (tools called, health from statistics vs LLM, proposed action, policy outcome and why), advisor results, notifications, every LLM call's duration and attempt count |
-| `WARNING` | Rejected LLM answers (with the reason) that are being retried, 4xx responses, 503/502 responses, terminations |
-| `ERROR` | LLM unavailable, an LLM step that failed after all retries, 5xx responses, unexpected errors with full traceback |
-| `DEBUG` | Everything above plus the full LLM prompts and answers, agent notes and command parameter values. Use it for a short troubleshooting session: it is verbose and includes request text |
+- **App activity:** startup settings (never the MongoDB connection string), every request with status and duration, and PAT service start-up.
+- **Agent and advisor decisions:** each step's facts and decisions (tools called, health from statistics vs LLM, proposed action, policy outcome and why), advisor results, and notifications.
+- **Every LLM interaction, in full:**
+  - The exact messages sent on each attempt, including the retry feedback.
+  - The model's raw answer, accepted or rejected.
+  - Each agent turn: the model's reply and tool calls with arguments, each tool result, each nudge, and the agent's final notes.
+  - Each call's duration and attempt count.
+- **Warnings and errors:** rejected answers and 4xx responses are WARNING. An unavailable LLM, a step that failed after all retries, 5xx responses and unexpected errors (with traceback) are ERROR.
 
-Run with `uv run python run.py --log-level DEBUG` to turn on debug logs. For a log tool, add `--log-format json`.
+Because prompts and answers are logged in full, the log grows quickly (the file rotates at 5 MB and keeps 5) and contains request text. That's fine for synthetic data; review it before using real data. Use `--log-level WARNING` to keep only problems. For a log tool, add `--log-format json`.
 
 ## Trying it out
 
@@ -413,7 +415,7 @@ To test against the **real** LLM, follow [Running the API](#running-the-api) and
 | Log says "MONGODB_URI is not configured" | You pressed Enter at the prompt, used `--in-memory`, or started with plain `uvicorn` | Start with `uv run python run.py` and paste the connection string. The app still runs, using memory |
 | No connection-string prompt appears | Not an interactive terminal, or `MONGODB_URI` is already set | Run it in a normal terminal window; check `echo $MONGODB_URI` (Mac) or `$env:MONGODB_URI` (Windows) |
 | 503 `llm_unavailable`, or `/health` says the LLM is unavailable | Ollama isn't running, or the model isn't downloaded | `ollama serve`, and `ollama pull` the configured model (default `qwen2.5:1.5b`); no API restart needed |
-| Need to know what happened in a request | | Take the `requestId` from the error body (or the `X-Request-ID` header) and search `logs/app.log` for it. Add `--log-level DEBUG` to see the LLM prompts and answers |
+| Need to know what happened in a request | | Take the `requestId` from the error body (or the `X-Request-ID` header) and search `logs/app.log` for it. The LLM's prompts and raw answers are in the same lines |
 | 502 `llm_invalid_output` | The model's answer kept failing a check (the response lists the problems) | Retry. Small local models fail checks more often; a larger model (`--llm-model qwen2.5:3b`) or a hosted one reduces this |
 | `/pat` lists no PATs, or ticks say "terminated" | Demo PATs are stale | `uv run python -m pat.seed --in-flight-only` |
 | `/pat/{id}/tick` returns 409 | An escalation is waiting for an answer | Answer it with `/pat/{id}/resume` |

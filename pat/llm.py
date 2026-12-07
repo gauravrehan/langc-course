@@ -8,7 +8,6 @@ There are no fallbacks: an unreachable LLM raises LLMUnavailableError, and an
 answer that keeps failing its checks raises LLMOutputError (see llm_service).
 """
 
-import json
 import logging
 from typing import Any, Callable, TypeVar
 
@@ -50,7 +49,6 @@ def invoke_structured(
     `validate` returns the problems with an answer (empty list when acceptable).
     Raises LLMUnavailableError or LLMOutputError.
     """
-    logger.debug("LLM request [%s]: %s", phase, json.dumps(messages, default=str)[:4000])
 
     def invoke(current: list[Any]) -> Any:
         return llm.with_structured_output(schema, method="json_schema").invoke(current)
@@ -68,7 +66,6 @@ def invoke_structured(
     result = call_with_retries(invoke, messages, phase, check)
     if isinstance(result, dict):
         result = schema.model_validate(result)
-    logger.debug("LLM response [%s]: %s", phase, result.model_dump_json())
     return result
 
 

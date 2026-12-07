@@ -306,12 +306,13 @@ HTTP (pat/api.py)
 - **Never in modules:** don't call `basicConfig`, add handlers, set levels or set `propagate` in a module.
 - **Loggers:** every module uses `logger = logging.getLogger(__name__)` (names like `pat.monitor_graph`, `llm_service`). Use `%s` arguments, not f-strings, in log calls.
 - **Request ids:** the `log_requests` middleware in `chat.py` sets `logging_config.request_id_var` for each request, and the filter puts it on every line. Graph nodes inherit it, so there's no need to pass ids around.
-- **Levels:**
-  - INFO: one line per decision or outcome, with the facts behind it.
+- **Levels (the user wants everything at INFO, kept simple):**
+  - INFO: everything else, including every LLM request and raw response in full. `call_with_retries` logs each attempt's messages and answer; `agent_reason` logs each turn, tool call and result, nudge and the notes.
   - WARNING: recoverable problems (rejected LLM answers, 4xx).
   - ERROR: failures.
-  - DEBUG: full prompts, answers, notes and parameter values.
-- **Never log secrets:** never log `MONGODB_URI` or any connection string. Request text and prompts are DEBUG-only.
+  - Don't add DEBUG-only logs.
+- **One line per entry:** pass free text through `llm_service.to_log_json()` so line breaks are escaped and searching by request id keeps working.
+- **Never log secrets:** never log `MONGODB_URI` or any connection string.
 - **New decision points:** when adding a node or decision, log what was decided and why at INFO, in the same style as the existing `Health for ...` and `Policy for ...` lines.
 - **Tests:** test modules add a `NullHandler` to the root logger so expected warnings don't print. Assert on logs with `self.assertLogs("<logger name>", level)`.
 

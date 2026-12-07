@@ -3,7 +3,7 @@
     uv run python run.py                 # asks for the MongoDB connection string (hidden)
     uv run python run.py --in-memory     # no MongoDB, no question
     uv run python run.py --reload --port 8001
-    uv run python run.py --log-level DEBUG   # also log full LLM prompts and answers
+    uv run python run.py --log-level WARNING  # only problems (INFO logs everything, LLM calls included)
 
 If MONGODB_URI is already set in the environment, it is used without asking.
 """

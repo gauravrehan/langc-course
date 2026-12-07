@@ -7,12 +7,12 @@
 - Settings come from environment variables, which `run.py` sets from its
   command-line options:
 
-    LOG_LEVEL   DEBUG | INFO (default) | WARNING | ERROR
+    LOG_LEVEL   INFO (default, everything) | WARNING | ERROR
     LOG_FILE    path of the log file (default logs/app.log); empty to disable
     LOG_FORMAT  text (default) | json
 
-INFO shows what the app decided and why; DEBUG adds full LLM prompts and answers.
-Secrets (the MongoDB connection string) are never logged.
+Everything is logged at INFO, including every LLM request and raw answer in
+full. Secrets (the MongoDB connection string) are never logged.
 """
 
 import json

@@ -140,32 +140,6 @@ def _label(parameter: dict[str, Any]) -> str:
     return parameter.get("displayName", parameter["name"])
 
 
-def _log_llm_request(phase: str, messages: list[tuple[str, Any]]) -> None:
-    request = [
-        {"role": role, "content": content}
-        for role, content in messages
-    ]
-    logger.debug(
-        "LLM request [%s]: %s",
-        phase,
-        json.dumps(request, ensure_ascii=False, default=str),
-    )
-
-
-def _log_llm_response(phase: str, response: Any) -> None:
-    if isinstance(response, BaseModel):
-        response_data = response.model_dump()
-    elif hasattr(response, "content"):
-        response_data = response.content
-    else:
-        response_data = response
-    logger.debug(
-        "LLM response [%s]: %s",
-        phase,
-        json.dumps(response_data, ensure_ascii=False, default=str),
-    )
-
-
 # --------------------------------------------------------------------------
 # Tool selection
 # --------------------------------------------------------------------------
@@ -253,7 +227,6 @@ def identify_tool(state: ChatState) -> dict[str, Any]:
             + json.dumps(tool_options),
         ),
     ]
-    _log_llm_request("tool_selection", prompt)
     # No fallback: LLM errors propagate (LLMUnavailableError -> 503, LLMOutputError -> 502).
     selector = _build_tool_selector(
         [tool["toolName"] for tool in available_tools]
@@ -261,7 +234,6 @@ def identify_tool(state: ChatState) -> dict[str, Any]:
     selection = call_with_retries(
         selector.invoke, prompt, "chat.identify_tool", _structured_answer_problems
     )
-    _log_llm_response("tool_selection", selection)
 
     if isinstance(selection, BaseModel):
         selection = selection.model_dump()
@@ -384,11 +356,9 @@ def _invoke_extraction(
 ) -> dict[str, Any]:
     """Run structured extraction. LLM errors propagate; there is no fallback."""
     model = llm.with_structured_output(schema, method="json_schema")
-    _log_llm_request("parameter_extraction", prompt)
     result = call_with_retries(
         model.invoke, prompt, "chat.parameter_extraction", _structured_answer_problems
     )
-    _log_llm_response("parameter_extraction", result)
     extracted = result.model_dump() if isinstance(result, BaseModel) else result
     return extracted if isinstance(extracted, dict) else {}
 
@@ -830,14 +800,12 @@ def classify_confirmation(state: ChatState) -> dict[str, Any]:
             f"User reply: {reply}",
         ),
     ]
-    _log_llm_request("confirmation_classification", prompt)
     interpretation = call_with_retries(
         confirmation_classifier.invoke,
         prompt,
         "chat.confirmation_classification",
         _structured_answer_problems,
     )
-    _log_llm_response("confirmation_classification", interpretation)
     if isinstance(interpretation, BaseModel):
         logger.info(
             "Confirmation reply for %s classified as %s (confidence %.2f)",
@@ -892,7 +860,7 @@ def prepare_command(state: ChatState) -> dict[str, Any]:
         "Command ready: %s with parameters %s",
         state["tool"], sorted((state.get("parameters") or {}).keys()),
     )
-    logger.debug("Command parameter values: %s", state.get("parameters"))
+    logger.info("Command parameter values: %s", state.get("parameters"))
     return {
         "status": "ready_to_execute",
         "message": "Confirmed. Run the requested action in the web application.",

@@ -6,6 +6,7 @@ a check, it is asked again with feedback; after MAX_RETRIES the request
 fails with LLMOutputError (HTTP 502).
 """
 
+import json
 import logging
 import os
 import time
@@ -118,7 +119,7 @@ def ensure_llm_available(provider: str, model: str) -> None:
         if status["status"] == "unavailable":
             logger.error("LLM %s/%s unavailable: %s", provider, model, status["detail"])
         else:
-            logger.debug("LLM %s/%s available", provider, model)
+            logger.info("LLM %s/%s available", provider, model)
     if status["status"] == "unavailable":
         raise LLMUnavailableError(status["detail"])
 
@@ -133,6 +134,31 @@ def is_unavailable_error(error: BaseException) -> bool:
         return True
     status = getattr(error, "status_code", None)  # ollama.ResponseError and HTTP client errors
     return isinstance(status, int) and (status == 404 or status >= 500)
+
+
+def message_to_dict(message: Any) -> dict[str, Any]:
+    """A (role, content) tuple or LangChain message as plain data for the log."""
+    if isinstance(message, tuple) and len(message) == 2:
+        return {"role": message[0], "content": message[1]}
+    entry: dict[str, Any] = {"role": getattr(message, "type", type(message).__name__), "content": getattr(message, "content", message)}
+    if getattr(message, "tool_calls", None):
+        entry["tool_calls"] = [{"name": call.get("name"), "args": call.get("args")} for call in message.tool_calls]
+    if getattr(message, "tool_call_id", None):
+        entry["tool_call_id"] = message.tool_call_id
+    return entry
+
+
+def answer_to_data(answer: Any) -> Any:
+    """The LLM's raw answer as plain data for the log."""
+    if hasattr(answer, "model_dump"):
+        return answer.model_dump()
+    if hasattr(answer, "content") or isinstance(answer, tuple):
+        return message_to_dict(answer)
+    return answer
+
+
+def to_log_json(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False, default=str)
 
 
 def call_with_retries(
@@ -150,6 +176,10 @@ def call_with_retries(
     started = time.perf_counter()
     for attempt in range(max_retries + 1):
         attempt_started = time.perf_counter()
+        logger.info(
+            "LLM request [%s] attempt %d of %d: %s",
+            step, attempt + 1, max_retries + 1, to_log_json([message_to_dict(m) for m in messages]),
+        )
         try:
             result = invoke(messages)
         except LLMUnavailableError:
@@ -162,7 +192,12 @@ def call_with_retries(
                 )
                 raise LLMUnavailableError(f"LLM unavailable during {step}: {error}") from error
             problems = [f"the answer could not be read ({type(error).__name__}: {error})"]
+            logger.info(
+                "LLM response [%s] attempt %d: unreadable (%s)", step, attempt + 1,
+                to_log_json(f"{type(error).__name__}: {error}"),
+            )
         else:
+            logger.info("LLM response [%s] attempt %d: %s", step, attempt + 1, to_log_json(answer_to_data(result)))
             problems = validate(result) if validate else []
             if not problems:
                 logger.info(

@@ -99,3 +99,19 @@ class RetryTests(TestCase):
         with self.assertRaises(LLMUnavailableError):
             call_with_retries(invoke, [("human", "q")], "step")
         self.assertEqual(len(calls), 1)
+
+    def test_every_attempt_logs_request_and_raw_answer_at_info(self):
+        answers = iter(["first bad answer", "good answer"])
+        with self.assertLogs("llm_service", "INFO") as captured:
+            call_with_retries(
+                lambda _m: next(answers), [("system", "rules"), ("human", "question")], "step",
+                lambda r: [] if r == "good answer" else ["was bad"],
+            )
+        info = [record.getMessage() for record in captured.records if record.levelname == "INFO"]
+        requests = [line for line in info if line.startswith("LLM request [step]")]
+        responses = [line for line in info if line.startswith("LLM response [step]")]
+        self.assertEqual(len(requests), 2)
+        self.assertIn("question", requests[0])
+        self.assertIn("was bad", requests[1])  # the retry feedback is in the second request
+        self.assertIn("first bad answer", responses[0])  # rejected answers are logged too
+        self.assertIn("good answer", responses[1])

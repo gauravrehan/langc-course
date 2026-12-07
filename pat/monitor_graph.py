@@ -40,7 +40,14 @@ from pat.models import (
 from pat.predict import current_loads
 from pat.runtime import PatContext
 from pat.tools import TOOL_FUNCTIONS, ToolContext, build_tools, run_tool
-from llm_service import MAX_RETRIES, LLMOutputError, LLMUnavailableError, is_unavailable_error
+from llm_service import (
+    MAX_RETRIES,
+    LLMOutputError,
+    LLMUnavailableError,
+    is_unavailable_error,
+    message_to_dict,
+    to_log_json,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -287,7 +294,13 @@ def agent_reason(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str,
     notes = ""
     retries = 0
     steps = 0
+    turn = 0
+    logger.info(
+        "Agent request [monitor.agent_reason] for %s with tools %s: %s",
+        state["pat_id"], list(TOOL_FUNCTIONS), to_log_json([message_to_dict(m) for m in messages]),
+    )
     while steps < max_steps:
+        turn += 1
         try:
             reply = model.invoke(messages)
         except Exception as error:  # noqa: BLE001 - classified below
@@ -299,8 +312,10 @@ def agent_reason(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str,
             retries += 1
             logger.warning("Agent answer rejected for %s: %s", state["pat_id"], problem)
             messages.append(HumanMessage(f"Your previous answer was rejected because {problem}. Call a tool again."))
+            logger.info("Agent nudge for %s: %s", state["pat_id"], to_log_json(messages[-1].content))
             continue
         messages.append(reply)
+        logger.info("Agent turn %d for %s, LLM replied: %s", turn, state["pat_id"], to_log_json(message_to_dict(reply)))
         tool_calls = getattr(reply, "tool_calls", None) or []
         if not tool_calls:
             if calls:
@@ -313,6 +328,7 @@ def agent_reason(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str,
             messages.append(HumanMessage(
                 "You have not called any tool yet. Call at least one tool to check this PAT before answering."
             ))
+            logger.info("Agent nudge for %s: %s", state["pat_id"], to_log_json(messages[-1].content))
             continue
         steps += 1
         for call in tool_calls:
@@ -325,13 +341,14 @@ def agent_reason(state: MonitorState, runtime: Runtime[PatContext]) -> dict[str,
             else:
                 content = json.dumps({"error": f"Unknown tool {name}. Use one of: {', '.join(TOOL_FUNCTIONS)}"})
             messages.append(ToolMessage(content=content, tool_call_id=call.get("id") or str(name)))
+            logger.info("Agent tool result for %s, %s(%s): %s", state["pat_id"], name, to_log_json(call.get("args") or {}), content)
     if not calls:
         raise LLMOutputError("monitor.agent_reason", ["the agent made no valid tool calls"])
     logger.info(
         "Agent for %s called tools %s in %.1fs (%d LLM turns, %d nudges)",
         state["pat_id"], calls, time.perf_counter() - started, steps + 1, retries,
     )
-    logger.debug("Agent notes for %s: %s", state["pat_id"], notes)
+    logger.info("Agent notes for %s: %s", state["pat_id"], to_log_json(notes))
     return {"tool_results": tool_results, "tool_calls": calls, "agent_notes": notes[:1500]}
 
 

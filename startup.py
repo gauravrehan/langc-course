@@ -22,7 +22,7 @@ def add_mongodb_arguments(parser: argparse.ArgumentParser) -> None:
 
 def add_logging_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR"], type=str.upper,
-                        help="Log detail (default: INFO). DEBUG adds full LLM prompts and answers.")
+                        help="Log detail (default: INFO, which includes every LLM request and answer).")
     parser.add_argument("--log-file", help="Log file path (default: logs/app.log).")
     parser.add_argument("--no-log-file", action="store_true", help="Log to the console only.")
     parser.add_argument("--log-format", choices=["text", "json"], help="Log line format (default: text).")
